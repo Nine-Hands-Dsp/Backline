@@ -1,20 +1,25 @@
 #pragma once
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "BinaryData.h"
+#include <thread>
+#include <functional>
 
 namespace pmplat { std::wstring fileVersion (const std::wstring&); bool relaunchAsAdmin (const std::wstring&); }
 
 //==============================================================================
 // Donnees de Backline : liste des plugins (catalog/plugins.json, copie de celle du depot Download),
-// dernieres versions publiees sur GitHub, plugins trouves dans le dossier choisi, installation.
+// dernieres versions publiees sur le serveur (NAS), plugins trouves dans le dossier choisi, installation.
 //==============================================================================
 namespace pm
 {
     using namespace juce;
 
-    const String kOwner = "Nine-Hands-Dsp";
-    const String kAppRepo = "Backline";
-    const String kRaw = "https://raw.githubusercontent.com/Nine-Hands-Dsp/Backline/main/catalog/";
+    // serveur de Backline : dossier du NAS (adresse web ou dossier reseau), prepare par Preparer-NAS / le Compilateur
+    //   plugins.json, img/<Depot>.jpg, <Depot>/<Nom>-VST3-Windows.zip, <Depot>/<Depot>-Notice.pdf, <Depot>/<Depot>-Changelog.md,
+    //   app/version.txt, app/Backline-Windows.zip
+    const String kDefaultServer = "http://wigastation/backline";
+    // adresse de secours hors du reseau local : le NAS via Tailscale (pour les amis a qui le NAS est partage)
+    const String kTailscaleServer = "http://100.75.145.113/backline";
 
    #if JUCE_MAC
     constexpr bool isMac = true;
@@ -55,6 +60,95 @@ namespace pm
         return p;
     }
 
+    inline String cleanServer (String s)
+    {
+        s = s.trim();
+        while (s.endsWithChar ('/') || s.endsWithChar ('\\')) s = s.dropLastCharacters (1);
+        return s;
+    }
+    // liste des serveurs (fenetre "Backline servers") : adresses dans l'ordre d'essai, cochee = utilisee
+    const String kLanServer = "http://192.168.1.142/backline";
+    struct ServerEntry { String url; bool on = true; };
+    inline Array<ServerEntry> defaultServerList()
+    {
+        Array<ServerEntry> l;
+        l.add ({ kDefaultServer, true });
+        l.add ({ kLanServer, true });
+        l.add ({ kTailscaleServer, true });
+        return l;
+    }
+    // reglage "servers" : une ligne par adresse, "1|adresse" (cochee) ou "0|adresse"
+    inline Array<ServerEntry> serverList()
+    {
+        Array<ServerEntry> l;
+        const auto saved = settings().getValue ("servers");
+        if (saved.isNotEmpty())
+        {
+            for (auto& line : StringArray::fromLines (saved))
+            {
+                const auto u = cleanServer (line.fromFirstOccurrenceOf ("|", false, false));
+                if (u.isNotEmpty()) l.add ({ u, ! line.startsWith ("0") });
+            }
+            if (! l.isEmpty()) return l;
+        }
+        // premiere ouverture : l'ancienne adresse reglee en tete, puis les adresses par defaut
+        const auto old = cleanServer (settings().getValue ("server"));
+        if (old.isNotEmpty()) l.add ({ old, true });
+        for (auto& d : defaultServerList())
+        {
+            bool there = false;
+            for (auto& e : l) there = there || e.url.equalsIgnoreCase (d.url);
+            if (! there) l.add (d);
+        }
+        return l;
+    }
+    inline void saveServerList (const Array<ServerEntry>& l)
+    {
+        StringArray lines;
+        for (auto& e : l) lines.add (String (e.on ? "1|" : "0|") + e.url);
+        settings().setValue ("servers", lines.joinIntoString ("\n"));
+        settings().saveIfNeeded();
+    }
+    // adresses essayees dans l'ordre : les adresses cochees de la liste (adresse par defaut si aucune)
+    inline StringArray serverCandidates()
+    {
+        StringArray c;
+        for (auto& e : serverList()) if (e.on) c.addIfNotAlreadyThere (e.url, true);
+        if (c.isEmpty()) c.add (kDefaultServer);
+        return c;
+    }
+    // premiere adresse cochee
+    inline String configuredServer() { return serverCandidates()[0]; }
+    // adresse de secours trouvee automatiquement quand l'adresse reglee ne repond pas (vide sinon)
+    inline CriticalSection& serverLock() { static CriticalSection c; return c; }
+    inline String& serverFallbackRef() { static String s; return s; }
+    inline void setServerFallback (const String& s) { const ScopedLock l (serverLock()); serverFallbackRef() = s; }
+    inline String server()
+    {
+        { const ScopedLock l (serverLock()); if (serverFallbackRef().isNotEmpty()) return serverFallbackRef(); }
+        return configuredServer();
+    }
+    inline bool serverIsWeb() { return server().startsWithIgnoreCase ("http://") || server().startsWithIgnoreCase ("https://"); }
+
+    // chemin relatif du catalogue ("Octopus/Octopus-VST3-Windows.zip") -> adresse complete sur le serveur
+    inline String serverPath (const String& rel)
+    {
+        if (rel.startsWithIgnoreCase ("http://") || rel.startsWithIgnoreCase ("https://")) return rel;
+        auto parts = StringArray::fromTokens (rel.replaceCharacter ('\\', '/'), "/", "");
+        parts.removeEmptyStrings();
+        if (serverIsWeb())
+        {
+            for (auto& p : parts) p = URL::addEscapeChars (p, false);
+            return server() + "/" + parts.joinIntoString ("/");
+        }
+        File f (server());
+        for (auto& p : parts) f = f.getChildFile (p);
+        return f.getFullPathName();
+    }
+
+    // ouvre un fichier du serveur en lecture (web ou dossier reseau)
+    inline std::unique_ptr<InputStream> serverStream (const String& rel, int timeoutMs, int* status = nullptr);
+
     // ressource integree d'apres son nom de fichier d'origine
     inline const char* resource (const String& fileName, int& size)
     {
@@ -89,8 +183,10 @@ namespace pm
 
     struct Plugin
     {
-        String name, catalogVersion, family, desc, repo, urlWin, urlMac, notice, type, released, imgHash;
-        String latest;              // version de la derniere Release GitHub (vide tant qu'elle n'est pas connue)
+        String name, catalogVersion, family, desc, repo, urlWin, urlMac, notice, noticeMaj, changelog, changelogMaj, type, released, imgHash;
+        String latest;              // derniere version publiee : NAS ou GitHub, la plus haute (vide tant qu'elle n'est pas connue)
+        String ghVersion;           // derniere Release GitHub qui contient le zip de ce systeme (Windows ou macOS)
+        String ghUrl;               // zip de cette Release (utilise quand GitHub est au moins aussi recent que le NAS)
         String installedVersion;    // vide : pas installe
         File bundle;                // .vst3 trouve dans le dossier
         Image image;
@@ -106,7 +202,8 @@ namespace pm
         {
             return isInstalled() && installedVersion.isNotEmpty() && compareVersions (installedVersion, latestVersion()) < 0;
         }
-        String downloadUrl() const { return isMac ? urlMac : urlWin; }
+        String downloadUrl() const { return ghUrl.isNotEmpty() ? ghUrl : (isMac ? urlMac : urlWin); }
+        bool hasChangelog() const { return changelog.isNotEmpty() || ghVersion.isNotEmpty(); }   // NAS ou depot GitHub
         bool isNew() const
         {
             if (released.isEmpty()) return false;
@@ -141,6 +238,9 @@ namespace pm
                 e.desc = p["description"].toString(); e.repo = p["depot"].toString(); e.urlWin = p["windows"].toString();
                 e.urlMac = p["macos"].toString(); e.notice = p["notice"].toString(); e.type = p.getProperty ("type", "guitare").toString();
                 e.released = p.getProperty ("sortie", "").toString();
+                e.noticeMaj = p.getProperty ("notice_maj", "").toString();  // change a chaque nouvelle notice (Preparer-NAS)
+                e.changelog = p.getProperty ("changelog", "").toString();     // <Depot>/<Depot>-Changelog.md (Preparer-NAS / Compilateur)
+                e.changelogMaj = p.getProperty ("changelog_maj", "").toString();
                 e.imgHash = p.getProperty ("imgHash", "").toString();     // empreinte de la vignette (tools/sync_catalog.py)
                 if (e.name.isNotEmpty() && e.repo.isNotEmpty()) plugins.push_back (e);
             }
@@ -175,6 +275,43 @@ namespace pm
         }
     };
 
+    //------------------------------------------------------------------ GitHub : depot et nom du zip de chaque VST3
+    // d'apres les adresses GitHub de la liste integree (ex. FM-9 -> depot fm-9 ; FOG Z -> FogZ-VST3-Windows.zip),
+    // sinon : depot = nom du depot dans la liste, zip = meme nom que sur le NAS
+    struct GhTarget { String repo, asset; };
+    inline GhTarget ghTarget (const Plugin& p)
+    {
+        static const std::map<String, std::pair<String, String>> known = []
+        {
+            std::map<String, std::pair<String, String>> m;
+            int n = 0;
+            if (auto* d = resource ("plugins.json", n))
+            {
+                auto j = JSON::parse (String::fromUTF8 (d, n));
+                if (auto* arr = j["plugins"].getArray())
+                    for (auto& e : *arr)
+                    {
+                        const auto u = e[isMac ? "macos" : "windows"].toString();
+                        if (! u.contains ("github.com/")) continue;
+                        const auto repo = u.fromFirstOccurrenceOf ("github.com/", false, false).fromFirstOccurrenceOf ("/", false, false).upToFirstOccurrenceOf ("/", false, false);
+                        m[e["depot"].toString().toLowerCase()] = { repo, u.fromLastOccurrenceOf ("/", false, false) };
+                    }
+            }
+            return m;
+        }();
+        if (auto it = known.find (p.repo.toLowerCase()); it != known.end()) return { it->second.first, it->second.second };
+        auto base = [] (const String& u) { return u.replaceCharacter ('\\', '/').fromLastOccurrenceOf ("/", false, false); };
+        String asset;
+        if (isMac && p.urlMac.isNotEmpty()) asset = base (p.urlMac);
+        else if (p.urlWin.isNotEmpty()) asset = isMac ? base (p.urlWin).replace ("Windows", "macOS") : base (p.urlWin);
+        else asset = p.repo + "-VST3-" + String (isMac ? "macOS" : "Windows") + ".zip";
+        String repo = p.repo;
+        for (auto* u : { &p.urlWin, &p.urlMac })        // adresse GitHub deja dans la liste du NAS
+            if (u->contains ("github.com/"))
+                repo = u->fromFirstOccurrenceOf ("github.com/", false, false).fromFirstOccurrenceOf ("/", false, false).upToFirstOccurrenceOf ("/", false, false);
+        return { repo, asset };
+    }
+
     //------------------------------------------------------------------ reseau
     namespace Net
     {
@@ -206,28 +343,176 @@ namespace pm
             return mb.getSize() > 0 && dest.replaceWithData (mb.getData(), mb.getSize());
         }
 
-        // derniere version publiee : la page releases/latest redirige vers .../releases/tag/v1.2.3 (pas de limite d'API)
-        inline String latestTag (const String& repo)
+        //---------------------------------------------------------------- GitHub (Releases des VST3)
+        const String kGhOwner = "Nine-Hands-Dsp";
+
+        // le fichier existe-t-il dans cette Release ? (302 vers le stockage GitHub = oui, 404 = non ; sans l'API limitee)
+        inline bool ghAssetExists (const String& url)
         {
-            StringPairArray headers; int status = 0;
-            auto s = URL (noCache ("https://github.com/" + kOwner + "/" + repo + "/releases/latest")).createInputStream (opts (0, 10000, &headers, &status));
-            String loc;
-            for (auto& k : headers.getAllKeys()) if (k.equalsIgnoreCase ("location")) loc = headers[k];
-            if (loc.contains ("/tag/")) return cleanVersion (URL::removeEscapeChars (loc.fromLastOccurrenceOf ("/tag/", false, false)));
-            // sinon : flux Atom des Releases (pas de limite d'API), premiere entree = plus recente
-            {
-                const auto atom = getText (noCache ("https://github.com/" + kOwner + "/" + repo + "/releases.atom"), 10000);
-                if (atom.contains ("/releases/tag/"))
-                {
-                    auto t = atom.fromFirstOccurrenceOf ("/releases/tag/", false, false).upToFirstOccurrenceOf ("\"", false, false);
-                    t = cleanVersion (URL::removeEscapeChars (t));
-                    if (t.isNotEmpty()) return t;
-                }
-            }
-            // dernier recours : API GitHub (limitee a 60 requetes par heure)
-            const auto j = JSON::parse (getText (noCache ("https://api.github.com/repos/" + kOwner + "/" + repo + "/releases/latest"), 10000));
-            return cleanVersion (j.getProperty ("tag_name", "").toString());
+            int status = 0;
+            auto s = URL (url).createInputStream (opts (0, 10000, nullptr, &status));
+            return status >= 200 && status < 400;
         }
+
+        // derniere Release du depot qui contient le zip de ce systeme : { version, adresse du zip } (vides si rien)
+        // les 3 Releases les plus recentes sont essayees : la version macOS peut sortir apres la version Windows
+        inline std::pair<String, String> ghLatestAsset (const String& repo, const String& asset)
+        {
+            StringArray tags;
+            const auto atom = getText (noCache ("https://github.com/" + kGhOwner + "/" + repo + "/releases.atom"), 10000);
+            for (auto rest = atom; tags.size() < 3 && rest.contains ("/releases/tag/");)
+            {
+                rest = rest.fromFirstOccurrenceOf ("/releases/tag/", false, false);
+                const auto t = rest.upToFirstOccurrenceOf ("\"", false, false).upToFirstOccurrenceOf ("<", false, false).trim();
+                if (t.isNotEmpty()) tags.addIfNotAlreadyThere (t);
+            }
+            if (tags.isEmpty())        // flux indisponible : page releases/latest (redirection vers le tag)
+            {
+                StringPairArray headers; int status = 0;
+                auto s = URL (noCache ("https://github.com/" + kGhOwner + "/" + repo + "/releases/latest")).createInputStream (opts (0, 10000, &headers, &status));
+                for (auto& k : headers.getAllKeys())
+                    if (k.equalsIgnoreCase ("location") && headers[k].contains ("/tag/"))
+                        tags.add (headers[k].fromLastOccurrenceOf ("/tag/", false, false).trim());
+            }
+            for (auto& t : tags)
+            {
+                const auto url = "https://github.com/" + kGhOwner + "/" + repo + "/releases/download/" + t + "/" + URL::addEscapeChars (asset, false);
+                if (ghAssetExists (url)) return { cleanVersion (URL::removeEscapeChars (t)), url };
+            }
+            return {};
+        }
+
+        // texte d'un fichier du serveur (vide si introuvable)
+        inline String serverText (const String& rel, int timeoutMs = 10000)
+        {
+            int status = 0;
+            auto in = serverStream (rel, timeoutMs, &status);
+            if (in == nullptr || status >= 400) return {};
+            return in->readEntireStreamAsString();
+        }
+        inline bool serverFile (const String& rel, const File& dest, int timeoutMs = 15000)
+        {
+            int status = 0;
+            auto in = serverStream (rel, timeoutMs, &status);
+            if (in == nullptr || status >= 400) return false;
+            MemoryBlock mb;
+            in->readIntoMemoryBlock (mb);
+            return mb.getSize() > 0 && dest.replaceWithData (mb.getData(), mb.getSize());
+        }
+    }
+
+    inline std::unique_ptr<InputStream> serverStream (const String& rel, int timeoutMs, int* status)
+    {
+        const auto path = serverPath (rel);
+        if (path.startsWithIgnoreCase ("http://") || path.startsWithIgnoreCase ("https://"))
+            return URL (Net::noCache (path)).createInputStream (Net::opts (5, timeoutMs, nullptr, status));
+        auto f = std::make_unique<FileInputStream> (File (path));
+        if (! f->openedOk()) { if (status != nullptr) *status = 404; return {}; }
+        if (status != nullptr) *status = 200;
+        return f;
+    }
+
+    // ouvre la notice (navigateur pour une adresse web, lecteur PDF pour un dossier reseau)
+    inline void openOnServer (const String& rel)
+    {
+        const auto path = serverPath (rel);
+        if (path.startsWithIgnoreCase ("http")) URL (path).launchInDefaultBrowser();
+        else File (path).startAsProcess();
+    }
+
+    //------------------------------------------------------------------ changelog
+    // CHANGELOG.md (Markdown simple) -> page HTML sombre aux couleurs de Backline
+    inline String changelogHtml (const String& title, const String& md)
+    {
+        auto esc = [] (const String& s) { return s.replace ("&", "&amp;").replace ("<", "&lt;").replace (">", "&gt;"); };
+        auto inl = [&esc] (const String& in)
+        {
+            const auto s = esc (in);
+            String out; bool b = false, c = false;
+            for (int i = 0; i < s.length(); ++i)
+            {
+                if (s[i] == '*' && i + 1 < s.length() && s[i + 1] == '*') { out << (b ? "</b>" : "<b>"); b = ! b; ++i; continue; }
+                if (s[i] == '`') { out << (c ? "</code>" : "<code>"); c = ! c; continue; }
+                out += String::charToString (s[i]);
+            }
+            if (b) out << "</b>";
+            if (c) out << "</code>";
+            return out;
+        };
+        String body; bool inList = false;
+        auto closeList = [&] { if (inList) { body << "</ul>\n"; inList = false; } };
+        for (auto line : StringArray::fromLines (md))
+        {
+            const auto t = line.trimEnd();
+            const auto s = t.trimStart();
+            if (s.isEmpty()) { closeList(); continue; }
+            if (s.startsWith ("### ")) { closeList(); body << "<h3>" << inl (s.substring (4)) << "</h3>\n"; }
+            else if (s.startsWith ("## ")) { closeList(); body << "<h2>" << inl (s.substring (3)) << "</h2>\n"; }
+            else if (s.startsWith ("# ")) { closeList(); body << "<h1>" << inl (s.substring (2)) << "</h1>\n"; }
+            else if (s.startsWith ("- ") || s.startsWith ("* "))
+            {
+                if (! inList) { body << "<ul>\n"; inList = true; }
+                body << "<li>" << inl (s.substring (2)) << "</li>\n";
+            }
+            else if (inList && t.startsWithChar (' ')) body << "<div class=\"more\">" << inl (s) << "</div>\n";   // suite d'une puce
+            else { closeList(); body << "<p>" << inl (s) << "</p>\n"; }
+        }
+        closeList();
+        // en-tete : logo NINE HANDS | DSP  BACKLINE (vectoriel, blanc), plus grand que le titre « <VST> — changelog »
+        String logo;
+        {
+            int n = 0;
+            if (auto* d = resource ("NineHands_Backline_v002.svg", n))
+            {
+                logo = String::fromUTF8 (d, n);
+                const int s = logo.indexOf ("<svg");
+                logo = s >= 0 ? logo.substring (s).replaceFirstOccurrenceOf ("<svg ", "<svg style=\"display:block;width:100%;height:auto\" ") : String();
+            }
+        }
+        const String header = logo.isNotEmpty() ? "<div class=\"logo\" id=\"logo\">" + logo + "</div>\n"
+                                                : String ("<div class=\"top\">NINE HANDS | DSP &middot; Backline</div>\n");
+        return "<!DOCTYPE html>\n<html lang=\"fr\"><head><meta charset=\"utf-8\"><title>" + esc (title) + " - Changelog</title>\n"
+               "<style>body{margin:0;background:#13171d;color:#eef1f5;font:15px/1.55 Poppins,'Segoe UI',Arial,sans-serif}"
+               "main{max-width:860px;margin:0 auto;padding:36px 32px 60px}"
+               ".top{font-size:11px;letter-spacing:.16em;color:#8d96a4;text-transform:uppercase}"
+               ".logo{width:360px;max-width:100%;margin:2px 0 18px}"
+               "h1{font-size:26px;font-weight:600;margin:6px 0 22px}"
+               "h2{font-size:16px;font-weight:600;color:#4fc3f7;margin:28px 0 8px;padding-top:14px;border-top:1px solid #262c36}"
+               "h3{font-size:14px;color:#eef1f5;margin:18px 0 6px}"
+               "ul{margin:0;padding-left:20px}li{margin:4px 0;color:#d6dbe2}li::marker{color:#4fc3f7}"
+               ".more{color:#d6dbe2;margin:0 0 4px 20px}p{color:#8d96a4;margin:8px 0}"
+               "b{color:#fff;font-weight:600}code{background:#1c222b;border:1px solid #262c36;border-radius:4px;padding:0 4px;font-size:13px}"
+               "</style></head><body><main>" + header
+               + body + "</main>"
+               // largeur du logo = 1,6 x la largeur du texte du titre (h1)
+               "<script>(function(){var l=document.getElementById('logo'),h=document.querySelector('h1');if(!l||!h)return;"
+               "var r=document.createRange();r.selectNodeContents(h);var w=r.getBoundingClientRect().width;"
+               "if(w>0)l.style.width=Math.round(w*1.6)+'px';})();</script>"
+               "</body></html>\n";
+    }
+
+    // changelog : CHANGELOG.md du depot GitHub du VST3 (branche par defaut), sinon celui du serveur (NAS) ;
+    // mis en page et ouvert dans le navigateur ; done (ok) sur le thread des messages
+    inline void openChangelog (const String& name, const String& ghRepo, const String& rel, std::function<void (bool)> done)
+    {
+        std::thread ([name, ghRepo, rel, done]
+        {
+            String md;
+            if (ghRepo.isNotEmpty())
+                md = Net::getText (Net::noCache ("https://raw.githubusercontent.com/" + Net::kGhOwner + "/" + ghRepo + "/HEAD/CHANGELOG.md"), 10000);
+            if (md.trim().isEmpty() && rel.isNotEmpty())
+                md = Net::serverText (rel, 10000);
+            bool ok = md.trim().isNotEmpty();
+            File out;
+            if (ok)
+            {
+                auto dir = dataDir().getChildFile ("Changelogs");
+                dir.createDirectory();
+                out = dir.getChildFile (File::createLegalFileName (name) + " - Changelog.html");
+                ok = out.replaceWithText (changelogHtml (name, md), false, false, "\r\n");
+            }
+            MessageManager::callAsync ([ok, out, done] () mutable { if (ok) ok = out.startAsProcess(); if (done) done (ok); });
+        }).detach();
     }
 
     //------------------------------------------------------------------ plugins trouves dans le dossier
@@ -381,7 +666,7 @@ namespace pm
         const auto zip = tmp.getChildFile (p.repo + ".zip");
         {
             int status = 0;
-            auto s = URL (url).createInputStream (Net::opts (10, 20000, nullptr, &status));
+            auto s = serverStream (url, 20000, &status);
             if (s == nullptr || status >= 400) { err = "Download failed (" + p.name + (status > 0 ? ", HTTP " + String (status) : String()) + ")."; return false; }
             FileOutputStream out (zip);
             if (! out.openedOk()) { err = "Cannot write the temporary file."; return false; }
@@ -438,14 +723,13 @@ namespace pm
     // telecharge la derniere version de Backline, remplace l'application en place et renvoie ce qu'il faut relancer
     inline bool selfUpdate (std::function<void (float)> progress, const std::atomic<bool>& stop, String& err, File& relaunch)
     {
-        const String url = "https://github.com/" + kOwner + "/" + kAppRepo + "/releases/latest/download/Backline-"
-                         + String (isMac ? "macOS" : "Windows") + ".zip";
+        const String url = "app/Backline-" + String (isMac ? "macOS" : "Windows") + ".zip";
         auto tmp = dataDir().getChildFile ("AppUpdate");
         tmp.deleteRecursively(); tmp.createDirectory();
         const auto zip = tmp.getChildFile ("update.zip");
         {
             int status = 0;
-            auto s = URL (url).createInputStream (Net::opts (10, 20000, nullptr, &status));
+            auto s = serverStream (url, 20000, &status);
             if (s == nullptr || status >= 400) { err = "Backline update: download failed" + (status > 0 ? " (HTTP " + String (status) + ")" : String()) + "."; return false; }
             FileOutputStream out (zip);
             if (! out.openedOk()) { err = "Backline update: cannot write the temporary file."; return false; }

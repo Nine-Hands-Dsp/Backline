@@ -21,6 +21,7 @@ public:
             if (args.contains ("--folder")) v->useFolder (juce::File (args[args.indexOf ("--folder") + 1].unquoted()));
             v->setSize (1440, 900);
             if (args.contains ("--install")) v->testInstall (args[args.indexOf ("--install") + 1].unquoted());
+            if (args.contains ("--notices")) juce::Timer::callAfterDelay (800, [v] { v->testNotices(); });
             snapshot.reset (v);
             juce::Timer::callAfterDelay (2500, [this, out]
             {
