@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # Backline (NINE HANDS | DSP), anciennement Plugin manager : application Windows / macOS qui compare les VST3 installes
 # dans un dossier aux dernieres versions publiees sur GitHub, et les installe ou les met a jour.
-project(PluginManager VERSION 1.3.3)
+project(PluginManager VERSION 1.5.4)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +10,9 @@ set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "")
 
 # JUCE : dossier local si JUCE_DIR est fourni, sinon telechargement automatique
 set(JUCE_DIR "" CACHE PATH "Copie locale de JUCE (optionnel)")
+if(NOT (JUCE_DIR AND EXISTS "${JUCE_DIR}/CMakeLists.txt") AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../deps/JUCE/CMakeLists.txt")
+  set(JUCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../deps/JUCE")   # JUCE livre avec le paquet de sources
+endif()
 if(JUCE_DIR AND EXISTS "${JUCE_DIR}/CMakeLists.txt")
   add_subdirectory(${JUCE_DIR} JUCE)
 else()
@@ -26,6 +29,8 @@ endif()
 set(SESSION_DIR "" CACHE PATH "Copie locale du depot Session (optionnel)")
 if(SESSION_DIR AND EXISTS "${SESSION_DIR}/Source/SessionCore.cpp")
   set(SESSION_SRC "${SESSION_DIR}/Source")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Session/Source/SessionCore.cpp")
+  set(SESSION_SRC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Session/Source")   # copie integree : aucun telechargement
 else()
   include(FetchContent)
   FetchContent_Declare(NhSession
@@ -55,6 +60,7 @@ juce_add_binary_data(PMData SOURCES
   assets/fonts/Poppins-Medium.ttf
   assets/fonts/Poppins-Bold.ttf
   assets/logo/backline_logo_white.png
+  assets/logo/NineHands_Backline_v002.svg
   catalog/plugins.json
   ${CATALOG_IMAGES})
 

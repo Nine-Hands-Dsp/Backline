@@ -144,6 +144,182 @@ namespace pm
         }
     };
 
+    //------------------------------------------------------------------ liste des serveurs (adresses cochees essayees dans l'ordre)
+    struct ServerDialog : public Component
+    {
+        Array<ServerEntry> list;
+        std::function<void (bool)> onClose;      // true = OK (liste a enregistrer)
+        Fonts f; TextEditor input;
+        String hint;                             // message sous la liste (erreur de saisie)
+        int hot = -1;                            // 0..n-1 case, 100+i corbeille, 200 Add, 300 Default, 301 Cancel, 302 OK
+        static constexpr float rowH = 40.0f, boxW = 560.0f;
+
+        ServerDialog()
+        {
+            input.setTextToShowWhenEmpty ("http://... or \\\\NAS\\web\\backline", kFaint);
+            input.setIndents (12, 0);
+            input.setJustification (Justification::centredLeft);
+            input.setColour (TextEditor::backgroundColourId, Colours::transparentBlack);
+            input.setColour (TextEditor::outlineColourId, Colours::transparentBlack);
+            input.setColour (TextEditor::focusedOutlineColourId, Colours::transparentBlack);
+            input.setColour (TextEditor::textColourId, kText);
+            input.setColour (TextEditor::highlightColourId, kAccent.withAlpha (0.35f));
+            input.setColour (CaretComponent::caretColourId, kAccent);
+            input.onReturnKey = [this] { add(); };
+            input.onEscapeKey = [this] { close (false); };
+            input.onTextChange = [this] { if (hint.isNotEmpty()) { hint = {}; repaint(); } };
+            addAndMakeVisible (input);
+        }
+        void setFonts (const Fonts& fo) { f = fo; input.setFont (pf (f.reg, 13.0f)); }
+
+        Rectangle<float> box() const
+        {
+            const float h = 150.0f + rowH * (float) jmax (1, list.size()) + 62.0f + 62.0f;
+            return Rectangle<float> (boxW, h).withCentre (getLocalBounds().toFloat().getCentre());
+        }
+        Rectangle<float> listArea() const { return box().reduced (24.0f, 0).withTrimmedTop (104.0f).withHeight (rowH * (float) jmax (1, list.size())); }
+        Rectangle<float> row (int i) const { return listArea().withY (listArea().getY() + rowH * (float) i).withHeight (rowH); }
+        Rectangle<float> check (int i) const { auto r = row (i); return Rectangle<float> (30.0f, rowH).withPosition (r.getX() + 4.0f, r.getY()); }
+        Rectangle<float> trash (int i) const { auto r = row (i); return Rectangle<float> (34.0f, rowH).withPosition (r.getRight() - 36.0f, r.getY()); }
+        Rectangle<float> inputArea() const { auto b = listArea(); return Rectangle<float> (b.getWidth() - 96.0f, 34.0f).withPosition (b.getX(), b.getBottom() + 18.0f); }
+        Rectangle<float> addBtn() const { auto r = inputArea(); return Rectangle<float> (86.0f, 34.0f).withPosition (r.getRight() + 10.0f, r.getY()); }
+        Rectangle<float> footBtn (int k) const      // 0 Default (a gauche), 1 Cancel, 2 OK (a droite)
+        {
+            auto b = box().reduced (24.0f, 20.0f).removeFromBottom (36.0f);
+            if (k == 0) return b.removeFromLeft (96.0f);
+            const auto ok = b.removeFromRight (86.0f);
+            if (k == 2) return ok;
+            b.removeFromRight (10.0f);
+            return b.removeFromRight (96.0f);
+        }
+
+        static String tagFor (const String& u)
+        {
+            if (u.contains ("100.") || u.containsIgnoreCase (".ts.net")) return "Tailscale";
+            if (u.contains ("192.168.") || u.containsIgnoreCase ("wigastation")) return "Home network";
+            if (u.startsWith ("\\\\")) return "Network folder";
+            return {};
+        }
+
+        void resized() override { input.setBounds (inputArea().reduced (2.0f).toNearestInt()); }
+
+        void paint (Graphics& g) override
+        {
+            g.fillAll (Colours::black.withAlpha (0.55f));
+            const auto b = box();
+            g.setColour (kBg); g.fillRoundedRectangle (b, 12.0f);
+            g.setColour (kBorder); g.drawRoundedRectangle (b, 12.0f, 1.0f);
+            auto r = b.reduced (24.0f, 20.0f);
+            g.setColour (kText); g.setFont (pf (f.bold, 18.0f));
+            g.drawText ("Backline servers", r.removeFromTop (28.0f), Justification::centredLeft, true);
+            g.setColour (kDim); g.setFont (pf (f.reg, 13.0f));
+            g.drawFittedText ("Backline tries the checked addresses from top to bottom and uses the first one that answers. "
+                              "Web address (http://...) or network folder (\\\\NAS\\web\\backline).",
+                              r.withTrimmedTop (6.0f).withHeight (44.0f).toNearestInt(), Justification::topLeft, 3, 1.0f);
+
+            const auto la = listArea();
+            g.setColour (Colour (0xff0f1318)); g.fillRoundedRectangle (la.expanded (0, 2.0f), 8.0f);
+            g.setColour (kBorder); g.drawRoundedRectangle (la.expanded (0, 2.0f), 8.0f, 1.0f);
+            if (list.isEmpty())
+            {
+                g.setColour (kFaint); g.setFont (pf (f.reg, 13.0f));
+                g.drawText ("No address: add one below.", la, Justification::centred);
+            }
+            for (int i = 0; i < list.size(); ++i)
+            {
+                const auto rr = row (i);
+                if (i > 0) { g.setColour (kSep); g.drawHorizontalLine ((int) rr.getY(), rr.getX() + 12.0f, rr.getRight() - 12.0f); }
+                if (hot == i || hot == 100 + i) { g.setColour (kHover); g.fillRect (rr.reduced (1.0f, 1.0f)); }
+                const auto& e = list.getReference (i);
+                Ico::check (g, check (i).getCentre(), 9.0f, e.on);
+                g.setColour (Colour (0xff5d6675)); g.setFont (pf (f.med, 11.0f));
+                g.drawText (String (i + 1), Rectangle<float> (16.0f, rowH).withPosition (check (i).getRight() + 2.0f, rr.getY()), Justification::centred);
+                const auto tag = tagFor (e.url);
+                auto tr = rr.withTrimmedLeft (check (i).getRight() - rr.getX() + 24.0f).withTrimmedRight (44.0f);
+                if (tag.isNotEmpty())
+                {
+                    const float tw = GlyphArrangement::getStringWidth (pf (f.med, 11.0f), tag) + 18.0f;
+                    const auto pill = Rectangle<float> (tw, 20.0f).withPosition (tr.getRight() - tw, rr.getCentreY() - 10.0f);
+                    g.setColour (kAccent.withAlpha (e.on ? 0.16f : 0.07f)); g.fillRoundedRectangle (pill, 10.0f);
+                    g.setColour (e.on ? kAccent : kDim); g.setFont (pf (f.med, 11.0f));
+                    g.drawText (tag, pill, Justification::centred);
+                    tr.removeFromRight (tw + 8.0f);
+                }
+                g.setColour (e.on ? kText : kDim); g.setFont (pf (f.reg, 13.5f));
+                g.drawText (e.url, tr, Justification::centredLeft, true);
+                Ico::trash (g, trash (i).getCentre(), 8.5f, hot == 100 + i ? Colour (0xffff7a73) : kDim);
+            }
+
+            const auto ia = inputArea();
+            g.setColour (kHover); g.fillRoundedRectangle (ia, 7.0f);
+            g.setColour (input.hasKeyboardFocus (true) ? kAccent : kBorder); g.drawRoundedRectangle (ia.reduced (0.5f), 7.0f, 1.0f);
+            drawButton (g, addBtn(), "+ Add", hot == 200, false);
+            if (hint.isNotEmpty())
+            {
+                g.setColour (Colour (0xffff8a80)); g.setFont (pf (f.reg, 12.0f));
+                g.drawText (hint, ia.translated (0, 38.0f).withHeight (18.0f), Justification::centredLeft, true);
+            }
+            drawButton (g, footBtn (0), "Default", hot == 300, false);
+            drawButton (g, footBtn (1), "Cancel", hot == 301, false);
+            drawButton (g, footBtn (2), "OK", hot == 302, true);
+        }
+        void drawButton (Graphics& g, Rectangle<float> br, const String& t, bool h, bool pri)
+        {
+            const auto fill = pri ? kAccent : kHover;
+            g.setColour (h ? fill.brighter (0.12f) : fill); g.fillRoundedRectangle (br, 7.0f);
+            if (! pri) { g.setColour (kBorder); g.drawRoundedRectangle (br.reduced (0.5f), 7.0f, 1.0f); }
+            g.setColour (pri ? kInk : kText); g.setFont (pf (f.med, 13.5f));
+            g.drawText (t, br, Justification::centred);
+        }
+
+        int hit (Point<float> p) const
+        {
+            for (int i = 0; i < list.size(); ++i)
+            {
+                if (trash (i).contains (p)) return 100 + i;
+                if (row (i).contains (p)) return i;          // toute la ligne coche / decoche
+            }
+            if (addBtn().contains (p)) return 200;
+            for (int k = 0; k < 3; ++k) if (footBtn (k).contains (p)) return 300 + k;
+            return -1;
+        }
+        void mouseMove (const MouseEvent& e) override
+        {
+            const int h = hit (e.position);
+            if (h != hot) { hot = h; setMouseCursor (h >= 0 ? MouseCursor::PointingHandCursor : MouseCursor::NormalCursor); repaint(); }
+        }
+        void mouseExit (const MouseEvent&) override { if (hot != -1) { hot = -1; repaint(); } }
+        void mouseUp (const MouseEvent& e) override
+        {
+            const int h = hit (e.position);
+            if (h < 0) { if (! box().contains (e.position)) close (false); return; }
+            if (h < 100) list.getReference (h).on = ! list.getReference (h).on;
+            else if (h < 200) list.remove (h - 100);
+            else if (h == 200) { add(); return; }
+            else if (h == 300) list = defaultServerList();
+            else if (h == 301) { close (false); return; }
+            else if (h == 302) { close (true); return; }
+            hot = -1; resized(); repaint();
+        }
+        void add()
+        {
+            auto u = cleanServer (input.getText());
+            if (u.isEmpty()) { input.grabKeyboardFocus(); return; }
+            if (! u.startsWithIgnoreCase ("http://") && ! u.startsWithIgnoreCase ("https://") && ! u.startsWith ("\\\\"))
+                u = "http://" + u;                                   // "192.168.1.142/backline" -> web
+            for (auto& e : list) if (e.url.equalsIgnoreCase (u)) { hint = "This address is already in the list."; repaint(); return; }
+            list.add ({ u, true });
+            input.clear(); hint = {};
+            resized(); repaint();
+        }
+        void close (bool ok)
+        {
+            if (ok && input.getText().trim().isNotEmpty()) add();   // adresse tapee mais pas encore ajoutee
+            auto cb = onClose;
+            MessageManager::callAsync ([cb, ok] { if (cb) cb (ok); });
+        }
+    };
+
     //==============================================================================
     class ManagerView : public Component, private Timer
     {
@@ -213,6 +389,7 @@ namespace pm
             if (checker.joinable()) checker.join();
             if (installer.joinable()) installer.join();
             if (updater.joinable()) updater.join();
+            if (noticer.joinable()) noticer.join();
         }
 
         //------------------------------------------------------------------ dessin
@@ -279,9 +456,11 @@ namespace pm
             search.setBounds (searchRect().reduced (2));
             viewport.setBounds (getLocalBounds().withTrimmedTop (listTop).withTrimmedBottom (footerH).withTrimmedLeft (margin).withTrimmedRight (6));
             layoutList();
+            if (serverDialog != nullptr) serverDialog->setBounds (getLocalBounds());
         }
 
         void useFolder (const File& f) { dialog.reset(); setFolder (f); }      // tests
+        void testNotices() { settings().setValue ("noticesFolder", noticesFolder().getFullPathName()); updateNotices(); }
         void testInstall (const String& repo) { for (int i = 0; i < (int) cat.plugins.size(); ++i) if (cat.plugins[(size_t) i].repo == repo) enqueue ({ i }); }
 
     private:
@@ -301,8 +480,137 @@ namespace pm
         std::thread checker;
         std::atomic<bool> stopFlag { false }, checking { false };
         Time checkedAt; String appLatest;
+        int ghChecked = 0;           // VST3 dont la version GitHub a ete trouvee au dernier controle
         // mise a jour de l'application elle-meme
         std::thread updater;
+        std::thread noticer;                                // telechargement de toutes les notices
+        std::atomic<bool> noticesBusy { false };
+        std::atomic<int> noticesDone { 0 }, noticesTotal { 0 };
+
+        // notices : dossier memorise (modifiable), seules les notices nouvelles ou modifiees sont telechargees
+        bool hasNoticesFolder() const { return settings().getValue ("noticesFolder").isNotEmpty(); }
+        File noticesFolder() const
+        {
+            const File saved (settings().getValue ("noticesFolder"));
+            if (saved.getFullPathName().isNotEmpty()) return saved;
+            return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("NINE HANDS DSP").getChildFile ("Notices");
+        }
+        static String noticeFileName (const String& rel)
+        {
+            auto name = rel.replaceCharacter ('\\', '/').fromLastOccurrenceOf ("/", false, false);
+            name = URL::removeEscapeChars (name.upToFirstOccurrenceOf ("?", false, false));
+            if (! name.endsWithIgnoreCase (".pdf")) name << ".pdf";
+            return File::createLegalFileName (name);
+        }
+        // ce qui a deja ete telecharge : notice -> notice_maj
+        static File noticesRecordFile() { return dataDir().getChildFile ("Notices.json"); }
+        static var noticesRecord()
+        {
+            auto v = JSON::parse (noticesRecordFile().loadFileAsString());
+            return v.isObject() ? v : var (new DynamicObject());
+        }
+        struct NoticeJob { String rel, maj; };
+        std::vector<NoticeJob> pendingNotices() const
+        {
+            std::vector<NoticeJob> jobs;
+            const auto dir = noticesFolder();
+            const auto rec = noticesRecord();
+            StringArray seen;
+            for (auto& p : cat.plugins)
+            {
+                if (p.notice.isEmpty() || seen.contains (p.notice)) continue;
+                seen.add (p.notice);
+                const bool missing = ! dir.getChildFile (noticeFileName (p.notice)).existsAsFile();
+                const bool changed = p.noticeMaj.isNotEmpty() && rec.getProperty (Identifier (p.notice), var()).toString() != p.noticeMaj;
+                if (missing || changed) jobs.push_back ({ p.notice, p.noticeMaj });
+            }
+            return jobs;
+        }
+
+        // nombre de notices a mettre a jour (recalcule au plus toutes les 2 s : le pied est redessine souvent)
+        mutable int noticeCount = 0;
+        mutable uint32 noticeCountAt = 0;
+        int pendingNoticeCount() const
+        {
+            const auto now = Time::getMillisecondCounter();
+            if (noticeCountAt == 0 || now - noticeCountAt > 2000) { noticeCount = (int) pendingNotices().size(); noticeCountAt = now; }
+            return noticeCount;
+        }
+
+        std::unique_ptr<FileChooser> noticesChooser;
+        // choix du dossier des notices ; ensuite : telechargement si demande
+        void chooseNoticesFolder (bool thenUpdate)
+        {
+            if (noticesBusy) return;
+            noticesFolder().createDirectory();
+            noticesChooser = std::make_unique<FileChooser> ("Choose the folder for the notices", noticesFolder());
+            noticesChooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories,
+                [sp = SafePointer<ManagerView> (this), thenUpdate] (const FileChooser& fc)
+                {
+                    if (sp == nullptr) return;
+                    const auto dir = fc.getResult();
+                    if (dir.getFullPathName().isEmpty()) return;          // annule
+                    settings().setValue ("noticesFolder", dir.getFullPathName());
+                    settings().saveIfNeeded();
+                    sp->status = "Notices folder: " + dir.getFullPathName();
+                    sp->noticeCountAt = 0;
+                    if (thenUpdate) sp->updateNotices();
+                    sp->repaint();
+                });
+        }
+
+        // bouton Update notices : premiere fois -> choix du dossier, ensuite dossier memorise
+        void updateNotices()
+        {
+            if (noticesBusy) return;
+            if (! hasNoticesFolder()) { chooseNoticesFolder (true); return; }
+            auto jobs = pendingNotices();
+            if (jobs.empty()) { status = "All notices are up to date in " + noticesFolder().getFullPathName(); repaint(); return; }
+            if (noticer.joinable()) noticer.join();
+            const auto dir = noticesFolder();
+            dir.createDirectory();
+            noticesBusy = true; noticesDone = 0; noticesTotal = (int) jobs.size();
+            status = "Updating the notices in " + dir.getFullPathName() + "...";
+            repaint();
+            SafePointer<ManagerView> self (this);
+            noticer = std::thread ([this, self, jobs, dir]
+            {
+                int failed = 0;
+                StringArray names;
+                for (auto& j : jobs)
+                {
+                    if (stopFlag) return;
+                    const auto dest = dir.getChildFile (noticeFileName (j.rel));
+                    const auto tmp = dest.getSiblingFile (dest.getFileName() + ".part");
+                    if (Net::serverFile (j.rel, tmp, 20000) && tmp.moveFileTo (dest))
+                    {
+                        names.add (dest.getFileNameWithoutExtension());
+                        const String rel = j.rel, maj = j.maj;
+                        MessageManager::callAsync ([rel, maj]          // memorise la version telechargee
+                        {
+                            auto rec = noticesRecord();
+                            if (auto* o = rec.getDynamicObject()) o->setProperty (Identifier (rel), maj);
+                            noticesRecordFile().replaceWithText (JSON::toString (rec));
+                        });
+                    }
+                    else { tmp.deleteFile(); ++failed; }
+                    ++noticesDone;
+                    MessageManager::callAsync ([self] { if (self != nullptr) self->repaint(); });
+                }
+                MessageManager::callAsync ([self, failed, dir, names]
+                {
+                    if (self == nullptr) return;
+                    self->noticesBusy = false;
+                    self->noticeCountAt = 0;
+                    const int ok = names.size();
+                    self->status = (failed > 0 ? "!" : "") + String (ok) + " notice" + (ok > 1 ? "s" : "") + " updated"
+                                 + (ok > 0 && ok <= 3 ? " (" + names.joinIntoString (", ") + ")" : String())
+                                 + " in " + dir.getFullPathName()
+                                 + (failed > 0 ? " - " + String (failed) + " not found on the server" : String());
+                    self->repaint();
+                });
+            });
+        }
         std::atomic<bool> appUpdating { false };
         std::atomic<float> appProgress { 0.0f };
         bool appUpdateFailed = false;
@@ -318,6 +626,7 @@ namespace pm
         String status;               // commence par ! : erreur
         std::unique_ptr<FileChooser> chooser;
         std::unique_ptr<Dialog> dialog;
+        std::unique_ptr<ServerDialog> serverDialog;
         int hotHeader = -1;
 
         //------------------------------------------------------------------ geometrie de l'en-tete
@@ -443,9 +752,13 @@ namespace pm
         {
             const int nInst = (int) visibleWith ([] (const Plugin& p) { return ! p.isInstalled(); }).size();
             const int nUpd = (int) visibleWith ([] (const Plugin& p) { return p.hasUpdate(); }).size();
+            const int nNot = pendingNoticeCount();
             std::vector<Btn> b {
                 { "Install all  (" + String (nInst) + ")", {}, 1, kAccent.withAlpha (0.9f), nInst > 0 && folder.isDirectory() },
                 { "Update all  (" + String (nUpd) + ")", {}, 2, kOrange, nUpd > 0 },
+                { noticesBusy ? "Notices  " + String (noticesDone.load()) + " / " + String (noticesTotal.load())
+                              : "Update notices  (" + String (nNot) + ")", {}, 5, kHover, ! noticesBusy && (nNot > 0 || ! hasNoticesFolder()) },
+                { "Notices folder...", {}, 6, kHover, ! noticesBusy },
                 { "Refresh", {}, 3, kHover, ! checking },
                 { "Close", {}, 4, kHover, true } };
             float x = (float) getWidth() - margin;
@@ -496,6 +809,34 @@ namespace pm
             const float w = GlyphArrangement::getStringWidth (pf (fo.med, 12.0f), t) + 28.0f;
             return { footerButtons().front().r.getX() - 14.0f - w, (float) getHeight() - footerH + 18.0f, w, 26.0f };
         }
+        Rectangle<float> statusRect() const
+        {
+            const float right = footerButtons().front().r.getX() - 16.0f - (appUpdateRect().isEmpty() ? 0.0f : appUpdateRect().getWidth() + 14.0f);
+            return { (float) margin, (float) getHeight() - footerH + 14.0f, jmax (60.0f, right - (float) margin), 34.0f };
+        }
+
+        // liste des serveurs : adresses cochees essayees de haut en bas, ajout / suppression
+        void askServer()
+        {
+            serverDialog = std::make_unique<ServerDialog>();
+            serverDialog->setFonts (fo);
+            serverDialog->list = serverList();
+            serverDialog->onClose = [sp = SafePointer<ManagerView> (this)] (bool ok)
+            {
+                if (sp == nullptr || sp->serverDialog == nullptr) return;
+                const auto l = sp->serverDialog->list;
+                sp->serverDialog.reset();
+                if (! ok) return;
+                saveServerList (l);
+                setServerFallback ({});
+                sp->status = {};
+                sp->refresh();
+            };
+            addAndMakeVisible (*serverDialog);
+            serverDialog->setBounds (getLocalBounds());
+            serverDialog->input.grabKeyboardFocus();
+        }
+
         void drawFooter (Graphics& g)
         {
             for (auto& b : footerButtons())
@@ -521,15 +862,18 @@ namespace pm
             {
                 if (current().isNotEmpty()) s = "Installing " + nameOf (current()) + "  " + String (roundToInt (progress.load() * 100.0f)) + " %"
                                                   + (queuedCount() == 0 ? String() : "  -  " + String (queuedCount()) + " queued");
-                else if (checking) s = "Checking GitHub...";
-                else if (checkedAt.toMilliseconds() > 0) s = "GitHub checked " + checkedAt.formatted ("%d/%m/%Y %H:%M");
+                else if (checking) s = "Checking " + server() + "...";
+                else if (checkedAt.toMilliseconds() > 0) s = "Checked " + checkedAt.formatted ("%d/%m/%Y %H:%M") + "  -  " + server() + (ghChecked > 0 ? "  +  GitHub" : "");
             }
             const auto dot = Rectangle<float> (14.0f, 14.0f).withPosition (sr.getX(), sr.getCentreY() - 7.0f);
             if (err) { g.setColour (kRed); g.fillEllipse (dot); }
             else if (checking || current().isNotEmpty()) Ico::ring (g, dot.getCentre(), 6.0f, (float) std::fmod (Time::getMillisecondCounterHiRes() / 900.0, 1.0), kAccent);
             else if (checkedAt.toMilliseconds() > 0) Ico::check (g, dot.getCentre(), 7.0f, true);
-            g.setColour (err ? Colour (0xffff8a80) : kDim); g.setFont (pf (fo.reg, 13.0f));
+            g.setColour (err ? Colour (0xffff8a80) : (hotHeader == 500 ? kText : kDim)); g.setFont (pf (fo.reg, 13.0f));
             g.drawText (s, sr.withTrimmedLeft (22.0f), Justification::centredLeft, true);
+            // version de l'application, en petit tout en bas
+            g.setColour (kDim.withAlpha (0.75f)); g.setFont (pf (fo.reg, 10.5f));
+            g.drawText ("Backline v" APP_VERSION, Rectangle<float> ((float) margin, (float) getHeight() - 16.0f, 300.0f, 13.0f), Justification::centredLeft, false);
         }
 
         //------------------------------------------------------------------ filtres
@@ -570,11 +914,14 @@ namespace pm
         //------------------------------------------------------------------ liste des fiches
         struct Item { Rectangle<int> r; int plugin = -1; String family; };
         std::vector<Item> items;
-        static constexpr int gap = 10, minCard = 136, pad = 7;
+        static constexpr int gap = 10, minCard = 240, pad = 7;   // 240 : place pour Notice + Changelog
         static int cardH (int cw) { return (cw - 2 * pad) + pad + 106; }
         static Rectangle<int> screenRect (Rectangle<int> c) { const int s = c.getWidth() - 2 * pad; return { c.getX() + pad, c.getY() + pad, s, s }; }
         static Point<float> btnCentre (Rectangle<int> c, int k) { return { c.getX() + pad + 13.0f + k * 30.0f, c.getBottom() - 21.0f }; }
         static Rectangle<float> pillRect (Rectangle<int> c) { const auto b = btnCentre (c, 2); return { b.x + 16.0f, b.y - 11.0f, (float) c.getRight() - pad - 2.0f - (b.x + 16.0f), 22.0f }; }
+        static constexpr float noticeW = 52.0f, pillGap = 5.0f;
+        static Rectangle<float> noticeRect (Rectangle<int> c) { return pillRect (c).withWidth (noticeW); }
+        static Rectangle<float> changelogRect (Rectangle<int> c) { return pillRect (c).withTrimmedLeft (noticeW + pillGap); }
         static Rectangle<float> starRect (Rectangle<int> c) { auto s = screenRect (c).toFloat(); return { s.getX() + 5.0f, s.getY() + 5.0f, 20.0f, 20.0f }; }
 
         void layoutList()
@@ -609,7 +956,7 @@ namespace pm
         struct List : public Component
         {
             ManagerView* owner = nullptr;
-            int hover = -1, hotBtn = -1;      // hotBtn : 0 fleche, 1 coche, 2 corbeille, 3 notice, 4 etoile
+            int hover = -1, hotBtn = -1;      // hotBtn : 0 fleche, 1 coche, 2 corbeille, 3 notice, 4 etoile, 5 changelog
 
             void paint (Graphics& g) override
             {
@@ -726,11 +1073,20 @@ namespace pm
                     }
                     else
                     {
+                        // Notice et Changelog : bleu plein (plus clair au survol), grises s'il n'y en a pas
                         const bool on = p.notice.isNotEmpty();
+                        const auto nr = noticeRect (it.r);
                         g.setColour (on ? ((hot && hotBtn == 3) ? kAccent.brighter (0.2f) : kAccent) : kHover.brighter (0.05f));
-                        g.fillRoundedRectangle (pr, 11.0f);
+                        g.fillRoundedRectangle (nr, 11.0f);
                         g.setColour (on ? kInk : kFaint); g.setFont (pf (o.fo.med, 8.8f));
-                        g.drawText ("Notice", pr, Justification::centred);
+                        g.drawText ("Notice", nr, Justification::centred);
+
+                        const bool cl = p.hasChangelog(), clHot = cl && hot && hotBtn == 5;
+                        const auto cr = changelogRect (it.r);
+                        g.setColour (cl ? (clHot ? kAccent.brighter (0.2f) : kAccent) : kHover.brighter (0.05f));
+                        g.fillRoundedRectangle (cr, 11.0f);
+                        g.setColour (cl ? kInk : kFaint);
+                        g.drawText ("Changelog", cr, Justification::centred);
                     }
                 }
             }
@@ -742,7 +1098,8 @@ namespace pm
                     if (it.plugin < 0 || ! it.r.contains (pos)) continue;
                     const auto pf = pos.toFloat();
                     for (int k = 0; k < 3; ++k) if (btnCentre (it.r, k).getDistanceFrom (pf) <= 13.0f) return { it.plugin, k };
-                    if (pillRect (it.r).contains (pf)) return { it.plugin, 3 };
+                    if (noticeRect (it.r).contains (pf)) return { it.plugin, 3 };
+                    if (changelogRect (it.r).contains (pf)) return { it.plugin, 5 };
                     if (starRect (it.r).expanded (2.0f).contains (pf)) return { it.plugin, 4 };
                     return { it.plugin, -1 };
                 }
@@ -771,7 +1128,8 @@ namespace pm
             auto& p = cat.plugins[(size_t) i];
             if (btn == 0 && (! p.isInstalled() || p.hasUpdate()) && current() != p.repo && ! isQueued (p.repo)) enqueue ({ i });
             else if (btn == 2 && p.isInstalled() && current() != p.repo) askUninstall (i);
-            else if (btn == 3 && p.notice.isNotEmpty()) URL (p.notice).launchInDefaultBrowser();
+            else if (btn == 3 && p.notice.isNotEmpty()) openOnServer (p.notice);
+            else if (btn == 5 && p.hasChangelog()) showChangelog (i);
             else if (btn == 4)
             {
                 if (favorites.contains (p.repo)) favorites.removeString (p.repo); else favorites.add (p.repo);
@@ -779,6 +1137,22 @@ namespace pm
                 if (statusFilter == 4) layoutList();
                 repaint(); list.repaint();
             }
+        }
+
+        // changelog du plugin : CHANGELOG.md du depot GitHub (sinon NAS), ouvert dans le navigateur (mis en page)
+        void showChangelog (int i)
+        {
+            const auto& p = cat.plugins[(size_t) i];
+            if (! p.hasChangelog()) return;
+            status = "Opening the changelog of " + p.name + "...";
+            repaint();
+            openChangelog (p.name, ghTarget (p).repo, p.changelog, [sp = SafePointer<ManagerView> (this), name = p.name] (bool ok)
+            {
+                if (sp == nullptr) return;
+                sp->status = ok ? "Changelog of " + name + " opened in your browser"
+                                : "!Changelog of " + name + " unavailable (GitHub and server)";
+                sp->repaint();
+            });
         }
 
         void cardMenu (int i)
@@ -795,8 +1169,8 @@ namespace pm
             addItem (m, 2, "Uninstall", icoClear, p.isInstalled() && ! busyHere);
             m.addSeparator();
             addItem (m, 3, "Open the notice", icoInfo, p.notice.isNotEmpty());
+            addItem (m, 5, "Open the changelog", icoInfo, p.hasChangelog());
             addItem (m, 4, "Show in folder", icoLoad, p.isInstalled());
-            addItem (m, 5, "Open the GitHub page", icoInfo);
             addItem (m, 6, favorites.contains (p.repo) ? "Remove from favorites" : "Add to favorites", icoPreset);
             m.showMenuAsync (PopupMenu::Options().withMousePosition(), [sp = SafePointer<ManagerView> (this), i] (int r)
             {
@@ -804,9 +1178,9 @@ namespace pm
                 auto& q = sp->cat.plugins[(size_t) i];
                 if (r == 1) sp->enqueue ({ i });
                 else if (r == 2) sp->askUninstall (i);
-                else if (r == 3) URL (q.notice).launchInDefaultBrowser();
+                else if (r == 3) openOnServer (q.notice);
+                else if (r == 5) sp->showChangelog (i);
                 else if (r == 4) q.bundle.revealToUser();
-                else if (r == 5) URL ("https://github.com/" + kOwner + "/" + q.repo).launchInDefaultBrowser();
                 else if (r == 6) sp->cardAction (i, 4);
             });
         }
@@ -949,7 +1323,7 @@ namespace pm
 
         void rescan() { scan (cat, folder); layoutList(); resized(); repaint(); if (sessionView != nullptr) sessionView->refreshPluginStatus(); }
 
-        // liste en ligne, visuels manquants, dernieres versions GitHub (en tache de fond)
+        // liste du serveur (NAS), visuels, versions publiees (en tache de fond)
         void refresh()
         {
             if (checking) return;
@@ -961,7 +1335,17 @@ namespace pm
             {
                 String json; StringArray names = repos; bool newImages = false;
                 {
-                    const auto t = Net::getText (Net::noCache (kRaw + "plugins.json"));
+                    // adresse reglee, sinon NAS local, sinon NAS via Tailscale : la premiere qui repond est gardee
+                    String t;
+                    const auto reglee = configuredServer();
+                    for (auto& cand : serverCandidates())
+                    {
+                        if (stopFlag) break;
+                        setServerFallback (cand == reglee ? String() : cand);
+                        t = Net::serverText ("plugins.json", cand == reglee ? 10000 : 6000);
+                        if (t.isNotEmpty()) break;
+                    }
+                    if (t.isEmpty()) setServerFallback ({});
                     Catalog c;
                     if (t.isNotEmpty() && c.parse (t))
                     {
@@ -971,35 +1355,50 @@ namespace pm
                             names.add (p.repo);
                             const auto img = Catalog::imageCache().getChildFile (p.repo + ".jpg");
                             const auto hashFile = Catalog::imageCache().getChildFile (p.repo + ".hash");
-                            const auto url = kRaw + "img/" + URL::addEscapeChars (p.repo, false) + ".jpg";
+                            const auto url = "img/" + p.repo + ".jpg";
                             int n = 0;
                             if (stopFlag) continue;
                             if (p.imgHash.isNotEmpty())
                             {
                                 // vignette changee dans la liste en ligne : on la retelecharge
-                                if (hashFile.loadFileAsString().trim() != p.imgHash && Net::getFile (url, img))
+                                if (hashFile.loadFileAsString().trim() != p.imgHash && Net::serverFile (url, img))
                                 { hashFile.replaceWithText (p.imgHash); newImages = true; }
                             }
                             else if (! img.existsAsFile() && resource (p.repo + ".jpg", n) == nullptr)
-                                newImages |= Net::getFile (url, img);
+                                newImages |= Net::serverFile (url, img);
                         }
                     }
                 }
+                // versions : celles du catalogue du serveur (plugins.json du NAS)
                 std::map<String, String> tags;
-                CriticalSection tl;
                 {
+                    Catalog c;
+                    if (json.isNotEmpty() && c.parse (json))
+                        for (auto& p : c.plugins) tags[p.repo] = p.catalogVersion;
+                }
+                // versions GitHub : derniere Release qui contient le zip Windows ou macOS de chaque VST3
+                std::map<String, std::pair<String, String>> gh;
+                {
+                    Catalog c;
+                    if (! (json.isNotEmpty() && c.parse (json))) c.loadLocal();
+                    CriticalSection ghLock;
                     ThreadPool pool (8);
-                    for (auto& r : names)
-                        pool.addJob ([this, r, &tags, &tl]
+                    for (auto& p : c.plugins)
+                    {
+                        const auto key = p.repo;
+                        const auto t = ghTarget (p);
+                        pool.addJob ([this, key, t, &gh, &ghLock]
                         {
                             if (stopFlag) return;
-                            const auto v = Net::latestTag (r);
-                            const ScopedLock sl (tl); tags[r] = v;
+                            const auto r = Net::ghLatestAsset (t.repo, t.asset);
+                            if (r.first.isNotEmpty()) { const ScopedLock l (ghLock); gh[key] = r; }
                         });
-                    while (pool.getNumJobs() > 0) Thread::sleep (30);
+                    }
+                    while (pool.getNumJobs() > 0 && ! stopFlag) Thread::sleep (50);
+                    pool.removeAllJobs (true, 2000);
                 }
-                const auto app = stopFlag ? String() : Net::latestTag (kAppRepo);
-                MessageManager::callAsync ([sp = self, json, tags, app, newImages]
+                const auto app = stopFlag ? String() : cleanVersion (Net::serverText ("app/version.txt").trim());
+                MessageManager::callAsync ([sp = self, json, tags, gh, app, newImages]
                 {
                     if (sp == nullptr) return;
                     if (json.isNotEmpty() && json != Catalog::cacheFile().loadFileAsString())
@@ -1009,13 +1408,27 @@ namespace pm
                     }
                     else if (newImages)
                         for (auto& p : sp->cat.plugins) p.image = Catalog::loadImage (p.repo);
-                    int ok = 0;
+                    int ok = 0, okGh = 0;
                     for (auto& p : sp->cat.plugins)
+                    {
+                        p.latest = {}; p.ghVersion = {}; p.ghUrl = {};
                         if (auto it = tags.find (p.repo); it != tags.end() && it->second.isNotEmpty()) { p.latest = it->second; ++ok; }
+                        if (auto g = gh.find (p.repo); g != gh.end())
+                        {
+                            ++okGh;
+                            p.ghVersion = g->second.first;
+                            // GitHub d'abord : version et zip Windows / macOS de la derniere Release GitHub ; le NAS ne sert que si GitHub n'a rien
+                            p.latest = p.ghVersion; p.ghUrl = g->second.second;
+                        }
+                    }
+                    sp->ghChecked = okGh;
                     sp->appLatest = app;
                     sp->checking = false;
                     sp->checkedAt = Time::getCurrentTime();
-                    if (ok == 0 && ! tags.empty()) sp->status = "!GitHub cannot be reached: versions from the built-in list.";
+                    if (json.isEmpty() && okGh > 0) sp->status = "!NAS not reachable: versions and downloads from GitHub only (click here to edit the server list).";
+                    else if (json.isEmpty()) sp->status = "!No server answers (" + String (serverCandidates().size()) + " checked addresses tried): check Tailscale is connected, or click here to edit the server list.";
+                    else if (ok == 0) sp->status = "!Server list is empty (" + server() + ").";
+                    else if (okGh == 0) sp->status = "!GitHub cannot be reached: versions and downloads from the NAS for now.";
                     sp->rescan();
                     sp->maybeSelfUpdate();
                 });
@@ -1034,6 +1447,7 @@ namespace pm
             if (folderRect().toFloat().contains (p)) return 100;
             for (auto& b : footerButtons()) if (b.r.contains (p)) return 200 + b.id;
             if (appUpdateRect().contains (p)) return 300;
+            if (statusRect().contains (p)) return 500;
             return -1;
         }
         void mouseMove (const MouseEvent& e) override
@@ -1054,13 +1468,16 @@ namespace pm
             else if (h == 202) enqueue (visibleWith ([] (const Plugin& p) { return p.hasUpdate(); }));
             else if (h == 203) { if (! checking) { rescan(); refresh(); } }
             else if (h == 204) JUCEApplication::getInstance()->systemRequestedQuit();
+            else if (h == 205) updateNotices();
+            else if (h == 206) chooseNoticesFolder (false);
             else if (h == 300 && ! appUpdating) { appUpdateFailed = false; maybeSelfUpdate(); }
+            else if (h == 500) askServer();
             if (h >= 0 && h < 20) { settings().saveIfNeeded(); layoutList(); viewport.setViewPosition (0, 0); repaint(); }
         }
 
         void timerCallback() override
         {
-            // nouvelle verification GitHub toutes les 10 minutes tant que l'application est ouverte et au repos
+            // nouvelle verification du serveur toutes les 10 minutes tant que l'application est ouverte et au repos
             if (! checking && ! appUpdating && current().isEmpty() && queuedCount() == 0 && checkedAt.toMilliseconds() > 0
                 && (Time::getCurrentTime() - checkedAt).inMinutes() >= 10.0)
                 refresh();
