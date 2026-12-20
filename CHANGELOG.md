@@ -1,5 +1,8 @@
 # Backline – historique des modifications
 
+## Catalogue (20 déc. 2026)
+- Glued 1.0.0 (compresseur de bus, famille Filtre & dynamique, type Studio) ajouté à la liste intégrée, avec sa vignette ; pas encore de notice.
+
 ## 1.5.4 (18 déc. 2026)
 - Bouton **Changelog** (et « Open the changelog » du clic droit) : télécharge le `CHANGELOG.md` du dépôt GitHub du VST3 (Nine-Hands-Dsp, branche par défaut), toujours la version du moment ; si GitHub ne répond pas ou que le dépôt n'en a pas, celui du NAS est utilisé.
 - Bouton actif dès que le VST3 a un changelog sur le NAS ou une Release sur GitHub (avant : grisé sans changelog sur le NAS).
