@@ -1,5 +1,5 @@
 {
-  "date": "20 novembre 2026",
+  "date": "20 décembre 2026",
   "familles": [
     {
       "id": "sat",
@@ -709,6 +709,20 @@
       "sortie": "2026-11-21T15:30:00+01:00",
       "sortie_version": "1.0.0",
       "imgHash": "f400f816b0eb"
+    },
+    {
+      "nom": "Glued",
+      "version": "1.0.0",
+      "famille": "fil",
+      "description": "Compresseur de bus à VCA et rétroaction : ratios 2:1, 4:1 et 10:1, release Auto, RANGE dans la boucle, MIX, filtre du détecteur, Peak Clip, sidechain externe et vu-mètre à aiguille.",
+      "depot": "Glued",
+      "windows": "https://github.com/Nine-Hands-Dsp/Glued/releases/latest/download/Glued-VST3-Windows.zip",
+      "macos": "https://github.com/Nine-Hands-Dsp/Glued/releases/latest/download/Glued-VST3-macOS.zip",
+      "notice": "",
+      "type": "studio",
+      "sortie": "2026-12-20T01:09:39+01:00",
+      "sortie_version": "1.0.0",
+      "imgHash": "0d0a18ffeece"
     }
   ]
 }
