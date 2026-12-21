@@ -1,5 +1,8 @@
 # Backline – historique des modifications
 
+## Catalogue (21 déc. 2026)
+- Noize 1.0.0 (transposeur d'octave chaotique, famille Pitch & synthèse, type Guitar) ajouté à la liste intégrée, avec sa vignette.
+
 ## Catalogue (20 déc. 2026)
 - Glued 1.0.0 (compresseur de bus, famille Filtre & dynamique, type Studio) ajouté à la liste intégrée, avec sa vignette ; pas encore de notice.
 
