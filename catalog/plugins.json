@@ -1,5 +1,5 @@
 {
-  "date": "21 décembre 2026",
+  "date": "22 décembre 2026",
   "familles": [
     {
       "id": "sat",
@@ -726,7 +726,7 @@
     },
     {
       "nom": "Noize",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "famille": "pit",
       "description": "Transposeur chaotique d'après The Noise (Tallon Electric) : guitare projetée une ou deux octaves plus haut, avec PANIC, CHAOS, SPEED et RISE pour la dérégler.",
       "depot": "Noize",
@@ -734,9 +734,9 @@
       "macos": "https://github.com/Nine-Hands-Dsp/Noize/releases/latest/download/Noize-VST3-macOS.zip",
       "notice": "",
       "type": "guitare",
-      "sortie": "2026-12-22T18:40:00+01:00",
-      "sortie_version": "2.1.0",
-      "imgHash": "fd42fc6592a6"
+      "sortie": "2026-12-22T22:20:00+01:00",
+      "sortie_version": "2.2.0",
+      "imgHash": "4c786196cf41"
     }
   ]
 }
