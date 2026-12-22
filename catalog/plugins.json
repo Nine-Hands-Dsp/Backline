@@ -726,7 +726,7 @@
     },
     {
       "nom": "Noize",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "famille": "pit",
  "description": "Transposeur chaotique : guitare projetée une ou deux octaves plus haut, avec PANIC, CHAOS, SPEED et RISE pour la dérégler.",
       "depot": "Noize",
@@ -734,8 +734,8 @@
       "macos": "https://github.com/Nine-Hands-Dsp/Noize/releases/latest/download/Noize-VST3-macOS.zip",
       "notice": "",
       "type": "guitare",
-      "sortie": "2026-12-22T18:00:00+01:00",
-      "sortie_version": "2.0.0",
+      "sortie": "2026-12-22T19:00:00+01:00",
+      "sortie_version": "2.1.0",
       "imgHash": "fd42fc6592a6"
     }
   ]
