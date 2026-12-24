@@ -641,7 +641,7 @@ namespace pm
         // verification GitHub
         std::thread checker;
         std::atomic<bool> stopFlag { false }, checking { false };
-        Time checkedAt; String appLatest;
+        Time checkedAt; String appLatest, appUrl;
         int ghChecked = 0;           // VST3 dont la version GitHub a ete trouvee au dernier controle
         // mise a jour de l'application elle-meme
         std::thread updater;
@@ -946,10 +946,10 @@ namespace pm
             if (updater.joinable()) updater.join();
             appUpdating = true; appProgress = 0.0f; status = {};
             SafePointer<ManagerView> self (this);
-            updater = std::thread ([this, self]
+            updater = std::thread ([this, self, from = appUrl]
             {
                 String err; File target;
-                const bool ok = pm::selfUpdate ([this] (float f) { appProgress = f; }, stopFlag, err, target);
+                const bool ok = pm::selfUpdate ([this] (float f) { appProgress = f; }, stopFlag, err, target, from);
                 if (stopFlag) return;
                 MessageManager::callAsync ([self, ok, err, target]
                 {
@@ -1677,8 +1677,15 @@ namespace pm
                     while (pool.getNumJobs() > 0 && ! stopFlag) Thread::sleep (50);
                     pool.removeAllJobs (true, 2000);
                 }
-                const auto app = stopFlag ? String() : cleanVersion (Net::serverText ("app/version.txt").trim());
-                MessageManager::callAsync ([sp = self, json, tags, gh, hist, app, newImages]
+                // version de Backline : NAS et Releases GitHub du depot Backline, la plus recente gagne
+                String app, appUrl;
+                if (! stopFlag)
+                {
+                    app = cleanVersion (Net::serverText ("app/version.txt").trim());
+                    const auto g = Net::ghLatestAsset ("Backline", String ("Backline-") + (isMac ? "macOS" : "Windows") + ".zip");
+                    if (g.first.isNotEmpty() && (app.isEmpty() || compareVersions (g.first, app) > 0)) { app = g.first; appUrl = g.second; }
+                }
+                MessageManager::callAsync ([sp = self, json, tags, gh, hist, app, appUrl, newImages]
                 {
                     if (sp == nullptr) return;
                     if (json.isNotEmpty() && json != Catalog::cacheFile().loadFileAsString())
@@ -1712,7 +1719,7 @@ namespace pm
                     if (! hist.empty()) sp->saveHistory();
                     sp->recordNotices();
                     sp->rebuildUpdates();
-                    sp->appLatest = app;
+                    sp->appLatest = app; sp->appUrl = appUrl;
                     sp->checking = false;
                     sp->checkedAt = Time::getCurrentTime();
                     if (json.isEmpty() && okGh > 0) sp->status = "!NAS not reachable: versions and downloads from GitHub only (click here to edit the server list).";

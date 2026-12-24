@@ -1,5 +1,8 @@
 # Backline – historique des modifications
 
+## 1.6.1 (24 déc. 2026)
+- Mise à jour automatique de Backline : la nouvelle version est cherchée aussi dans les Releases GitHub du dépôt Backline (plus seulement dans app/ du NAS) ; la plus récente des deux est téléchargée, installée, puis Backline se ferme et se relance.
+
 ## 1.6.0 (24 déc. 2026)
 - Rubrique **Updated** à la place de Favorites (en haut) : liste chronologique des mises à jour des VST3 et des notices, la plus récente en premier, regroupées par jour, avec la date, l'heure et le passage de version (ex. v1.18.95 → v1.18.98). Si un même VST3 (ou une même notice) a été mis à jour plusieurs fois dans la journée, seule la dernière est gardée. Clic sur une ligne VST3 : son changelog ; sur une ligne notice : la notice.
 - Historique des VST3 tiré des Releases GitHub (gardé d'une session à l'autre) ; historique des notices noté à chaque nouvelle notice vue sur le serveur.
