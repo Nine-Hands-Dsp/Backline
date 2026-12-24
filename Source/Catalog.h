@@ -738,7 +738,8 @@ namespace pm
 
     //------------------------------------------------------------------ mise a jour de l'application elle-meme
     // telecharge la derniere version de Backline, remplace l'application en place et renvoie ce qu'il faut relancer
-    inline bool selfUpdate (std::function<void (float)> progress, const std::atomic<bool>& stop, String& err, File& relaunch)
+    // fromUrl : adresse GitHub de la Release (si GitHub a une version plus recente que le NAS), sinon le zip du NAS
+    inline bool selfUpdate (std::function<void (float)> progress, const std::atomic<bool>& stop, String& err, File& relaunch, const String& fromUrl = {})
     {
         const String url = "app/Backline-" + String (isMac ? "macOS" : "Windows") + ".zip";
         auto tmp = dataDir().getChildFile ("AppUpdate");
@@ -746,7 +747,8 @@ namespace pm
         const auto zip = tmp.getChildFile ("update.zip");
         {
             int status = 0;
-            auto s = serverStream (url, 20000, &status);
+            auto s = fromUrl.isNotEmpty() ? URL (fromUrl).createInputStream (Net::opts (8, 30000, nullptr, &status))
+                                          : serverStream (url, 20000, &status);
             if (s == nullptr || status >= 400) { err = "Backline update: download failed" + (status > 0 ? " (HTTP " + String (status) + ")" : String()) + "."; return false; }
             FileOutputStream out (zip);
             if (! out.openedOk()) { err = "Backline update: cannot write the temporary file."; return false; }
