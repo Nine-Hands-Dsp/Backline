@@ -17,6 +17,7 @@ namespace pm
     // serveur de Backline : dossier du NAS (adresse web ou dossier reseau), prepare par Preparer-NAS / le Compilateur
     //   plugins.json, img/<Depot>.jpg, <Depot>/<Nom>-VST3-Windows.zip, <Depot>/<Depot>-Notice.pdf, <Depot>/<Depot>-Changelog.md,
     //   app/version.txt, app/Backline-Windows.zip
+    const String kGhRaw = "https://raw.githubusercontent.com/Nine-Hands-Dsp/Backline/main/";   // vignettes publiees sur GitHub
     const String kDefaultServer = "http://wigastation/backline";
     // adresse de secours hors du reseau local : le NAS via Tailscale (pour les amis a qui le NAS est partage)
     const String kTailscaleServer = "http://100.75.145.113/backline";
@@ -356,16 +357,32 @@ namespace pm
 
         // derniere Release du depot qui contient le zip de ce systeme : { version, adresse du zip } (vides si rien)
         // les 3 Releases les plus recentes sont essayees : la version macOS peut sortir apres la version Windows
-        inline std::pair<String, String> ghLatestAsset (const String& repo, const String& asset)
+        // Releases du flux Atom (plus recente d'abord) : tag brut + date de publication
+        struct GhRelease { String tag; Time when; };
+        inline std::vector<GhRelease> parseAtom (const String& atom)
+        {
+            std::vector<GhRelease> out;
+            StringArray seen;
+            for (auto rest = atom.fromFirstOccurrenceOf ("<entry>", false, false); rest.isNotEmpty();
+                 rest = rest.fromFirstOccurrenceOf ("<entry>", false, false))
+            {
+                const auto e = rest.upToFirstOccurrenceOf ("</entry>", false, false);
+                const auto t = e.fromFirstOccurrenceOf ("/releases/tag/", false, false)
+                                .upToFirstOccurrenceOf ("\"", false, false).upToFirstOccurrenceOf ("<", false, false).trim();
+                const auto d = e.fromFirstOccurrenceOf ("<updated>", false, false).upToFirstOccurrenceOf ("</updated>", false, false).trim();
+                if (t.isNotEmpty() && ! seen.contains (t)) { seen.add (t); out.push_back ({ t, Time::fromISO8601 (d) }); }
+                if (! rest.contains ("<entry>")) break;
+            }
+            return out;
+        }
+
+        inline std::pair<String, String> ghLatestAsset (const String& repo, const String& asset, std::vector<GhRelease>* history = nullptr)
         {
             StringArray tags;
             const auto atom = getText (noCache ("https://github.com/" + kGhOwner + "/" + repo + "/releases.atom"), 10000);
-            for (auto rest = atom; tags.size() < 3 && rest.contains ("/releases/tag/");)
-            {
-                rest = rest.fromFirstOccurrenceOf ("/releases/tag/", false, false);
-                const auto t = rest.upToFirstOccurrenceOf ("\"", false, false).upToFirstOccurrenceOf ("<", false, false).trim();
-                if (t.isNotEmpty()) tags.addIfNotAlreadyThere (t);
-            }
+            const auto rel = parseAtom (atom);
+            if (history != nullptr) *history = rel;
+            for (auto& r : rel) { if (tags.size() >= 3) break; tags.add (r.tag); }
             if (tags.isEmpty())        // flux indisponible : page releases/latest (redirection vers le tag)
             {
                 StringPairArray headers; int status = 0;
