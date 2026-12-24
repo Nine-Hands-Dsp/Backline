@@ -321,6 +321,48 @@ namespace pm
     };
 
     //==============================================================================
+    // defilement a la molette tres fluide : la molette fixe une cible, la vue la rejoint en douceur a chaque image
+    class SmoothViewport : public Viewport
+    {
+    public:
+        SmoothViewport() : vblank (this, [this] (double t) { step (t); }) {}
+
+        void mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w) override
+        {
+            if (getViewedComponent() == nullptr) return;
+            const double maxY = jmax (0, getViewedComponent()->getHeight() - getViewHeight());
+            if (! animating) { target = pos = (double) getViewPositionY(); }
+            const float d = std::abs (w.deltaY) > 0.0f ? w.deltaY : w.deltaX;
+            if (d == 0.0f) return;
+            // pave tactile : deplacement direct (il est deja fluide) ; molette : pas genereux et anime
+            const double px = w.isSmooth ? d * 600.0 : d * 340.0 * (w.isReversed ? -1.0 : 1.0);
+            target = jlimit (0.0, maxY, target - px);
+            if (w.isSmooth) { pos = target; setViewPosition (getViewPositionX(), roundToInt (pos)); return; }
+            animating = true; lastT = 0.0;
+            ignoreUnused (e);
+        }
+        void visibleAreaChanged (const Rectangle<int>& r) override
+        {
+            Viewport::visibleAreaChanged (r);
+            if (! animating) target = pos = (double) r.getY();        // barre de defilement, clavier...
+        }
+
+    private:
+        void step (double t)
+        {
+            if (! animating) return;
+            const double dt = lastT > 0.0 ? jlimit (0.001, 0.05, t - lastT) : 1.0 / 60.0;
+            lastT = t;
+            const double k = 1.0 - std::exp (-dt * 16.0);           // rattrape ~95 % de l'ecart en 0,19 s, quelle que soit la frequence d'ecran
+            pos += (target - pos) * k;
+            if (std::abs (target - pos) < 0.5) { pos = target; animating = false; }
+            setViewPosition (getViewPositionX(), roundToInt (pos));
+        }
+        VBlankAttachment vblank;
+        double target = 0.0, pos = 0.0, lastT = 0.0;
+        bool animating = false;
+    };
+
     class ManagerView : public Component, private Timer
     {
     public:
@@ -334,6 +376,8 @@ namespace pm
             menuLnf.f = fo; menuLnf.textScale = 13.0f / 15.0f;
 
             cat.loadLocal();
+            loadHistory();
+            rebuildUpdates();
             folder = File (settings().getValue ("folder"));
             statusFilter = jlimit (0, 5, settings().getIntValue ("statusFilter", 0));
             typeFilter = jlimit (0, 3, settings().getIntValue ("typeFilter", 0));
@@ -474,7 +518,125 @@ namespace pm
         int statusFilter = 0, typeFilter = 0;
         StringArray favorites;
         TextEditor search;
-        Viewport viewport;
+        SmoothViewport viewport;
+
+        //------------------------------------------------------------------ rubrique Updated : historique des mises a jour
+        struct UpdEntry { int plugin = -1; bool notice = false; Time when; String from, to; };
+        std::vector<UpdEntry> updates;                                       // plus recentes d'abord
+        std::map<String, std::vector<Net::GhRelease>> ghHistory;             // Releases GitHub par plugin (flux Atom)
+
+        static File historyFile() { return dataDir().getChildFile ("ReleaseHistory.json"); }
+        static File noticeHistoryFile() { return dataDir().getChildFile ("NoticeHistory.json"); }
+        void loadHistory()
+        {
+            ghHistory.clear();
+            auto j = JSON::parse (historyFile().loadFileAsString());
+            if (auto* o = j.getDynamicObject())
+                for (auto& kv : o->getProperties())
+                    if (auto* arr = kv.value.getArray())
+                    {
+                        std::vector<Net::GhRelease> v;
+                        for (auto& e : *arr) v.push_back ({ e["tag"].toString(), Time ((int64) e["t"]) });
+                        ghHistory[kv.name.toString()] = v;
+                    }
+        }
+        void saveHistory() const
+        {
+            auto* o = new DynamicObject();
+            for (auto& [k, v] : ghHistory)
+            {
+                Array<var> arr;
+                for (auto& r : v) { auto* e = new DynamicObject(); e->setProperty ("tag", r.tag); e->setProperty ("t", r.when.toMilliseconds()); arr.add (var (e)); }
+                o->setProperty (k, arr);
+            }
+            historyFile().replaceWithText (JSON::toString (var (o)));
+        }
+        // version du plugin a une date donnee (derniere Release GitHub publiee avant), sinon version actuelle
+        String versionAt (const Plugin& p, Time t) const
+        {
+            if (auto it = ghHistory.find (p.repo); it != ghHistory.end())
+            {
+                String best; Time bt;
+                for (auto& r : it->second) if (r.when <= t && (best.isEmpty() || r.when > bt)) { best = cleanVersion (URL::removeEscapeChars (r.tag)); bt = r.when; }
+                if (best.isNotEmpty()) return best;
+            }
+            return p.latestVersion();
+        }
+        static Time fromStamp (const String& maj)                            // notice_maj : AAAAMMJJhhmmss-taille (heure locale)
+        {
+            const auto d = maj.upToFirstOccurrenceOf ("-", false, false);
+            if (d.length() < 14) return {};
+            return Time (d.substring (0, 4).getIntValue(), d.substring (4, 6).getIntValue() - 1, d.substring (6, 8).getIntValue(),
+                         d.substring (8, 10).getIntValue(), d.substring (10, 12).getIntValue(), d.substring (12, 14).getIntValue(), 0, true);
+        }
+        // nouvelle notice vue sur le serveur : on la note avec la version du plugin a cette date
+        void recordNotices()
+        {
+            auto j = JSON::parse (noticeHistoryFile().loadFileAsString());
+            if (! j.isObject()) j = var (new DynamicObject());
+            bool changed = false;
+            for (auto& p : cat.plugins)
+            {
+                if (p.noticeMaj.isEmpty()) continue;
+                auto arr = j[Identifier (p.repo)];
+                if (! arr.isArray()) arr = Array<var>();
+                auto* a = arr.getArray();
+                if (a->size() > 0 && (*a)[a->size() - 1]["maj"].toString() == p.noticeMaj) continue;
+                auto* e = new DynamicObject();
+                e->setProperty ("maj", p.noticeMaj);
+                e->setProperty ("v", versionAt (p, fromStamp (p.noticeMaj)));
+                a->add (var (e));
+                while (a->size() > 30) a->remove (0);
+                j.getDynamicObject()->setProperty (Identifier (p.repo), arr);
+                changed = true;
+            }
+            if (changed) noticeHistoryFile().replaceWithText (JSON::toString (j));
+        }
+        static String dayKey (Time t) { return t.formatted ("%Y-%m-%d"); }
+        void rebuildUpdates()
+        {
+            updates.clear();
+            const auto nj = JSON::parse (noticeHistoryFile().loadFileAsString());
+            for (int i = 0; i < (int) cat.plugins.size(); ++i)
+            {
+                const auto& p = cat.plugins[(size_t) i];
+                // VST3 : une ligne par jour (la derniere version du jour), depuis la version d'avant ce jour-la
+                std::vector<Net::GhRelease> rel;
+                if (auto it = ghHistory.find (p.repo); it != ghHistory.end()) rel = it->second;
+                std::sort (rel.begin(), rel.end(), [] (auto& a, auto& b) { return a.when < b.when; });
+                if (rel.empty() && p.released.isNotEmpty())
+                    rel.push_back ({ p.catalogVersion, Time::fromISO8601 (p.released) });
+                for (size_t k = 0; k < rel.size(); ++k)
+                {
+                    if (k + 1 < rel.size() && dayKey (rel[k + 1].when) == dayKey (rel[k].when)) continue;   // pas la derniere du jour
+                    size_t first = k; while (first > 0 && dayKey (rel[first - 1].when) == dayKey (rel[k].when)) --first;
+                    UpdEntry e; e.plugin = i; e.when = rel[k].when;
+                    e.to = cleanVersion (URL::removeEscapeChars (rel[k].tag));
+                    if (first > 0) e.from = cleanVersion (URL::removeEscapeChars (rel[first - 1].tag));
+                    updates.push_back (e);
+                }
+                // notices : idem, d'apres l'historique des notices vues sur le serveur
+                if (auto* a = nj[Identifier (p.repo)].getArray())
+                    for (int k = 0; k < a->size(); ++k)
+                    {
+                        const auto t = fromStamp ((*a)[k]["maj"].toString());
+                        if (t.toMilliseconds() == 0) continue;
+                        if (k + 1 < a->size() && dayKey (fromStamp ((*a)[k + 1]["maj"].toString())) == dayKey (t)) continue;
+                        int first = k; while (first > 0 && dayKey (fromStamp ((*a)[first - 1]["maj"].toString())) == dayKey (t)) --first;
+                        UpdEntry e; e.plugin = i; e.notice = true; e.when = t;
+                        e.to = (*a)[k]["v"].toString();
+                        if (first > 0) e.from = (*a)[first - 1]["v"].toString();
+                        if (e.from == e.to) e.from = {};
+                        updates.push_back (e);
+                    }
+            }
+            std::sort (updates.begin(), updates.end(), [] (auto& a, auto& b) { return a.when > b.when; });
+        }
+        bool updVisible (const UpdEntry& u) const
+        {
+            const auto& p = cat.plugins[(size_t) u.plugin];
+            return matchesType (p, typeFilter) && matchesSearch (p);
+        }
 
         // verification GitHub
         std::thread checker;
@@ -652,7 +814,7 @@ namespace pm
         }
         std::vector<Seg> statusSegs() const
         {
-            const StringArray names { "All", "Installed", "Updates", "Not installed", "Favorites", "New" };
+            const StringArray names { "All", "Installed", "Updates", "Not installed", "Updated", "New" };
             Array<int> c; for (int i = 0; i < 6; ++i) c.add (countStatus (i));
             auto s = makeSegs (names, c, 0, 18.0f, 34.0f, false);
             const float w = s.back().second.getRight() + 3.0f, x0 = (float) getWidth() - margin - w;
@@ -889,7 +1051,7 @@ namespace pm
                 case 1: return p.isInstalled();
                 case 2: return p.hasUpdate();
                 case 3: return ! p.isInstalled();
-                case 4: return favorites.contains (p.repo);
+                case 4: return false;      // rubrique Updated : liste chronologique (voir layoutUpdates)
                 case 5: return p.isNew();
                 default: return true;
             }
@@ -899,7 +1061,13 @@ namespace pm
             const auto q = search.getText().trim().toLowerCase();
             return q.isEmpty() || p.name.toLowerCase().contains (q) || p.desc.toLowerCase().contains (q);
         }
-        int countStatus (int s) const { int n = 0; for (auto& p : cat.plugins) n += (matchesStatus (p, s) && matchesType (p, typeFilter)) ? 1 : 0; return n; }
+        int countStatus (int s) const
+        {
+            int n = 0;
+            if (s == 4) { for (auto& u : updates) n += (matchesType (cat.plugins[(size_t) u.plugin], typeFilter)) ? 1 : 0; return n; }
+            for (auto& p : cat.plugins) n += (matchesStatus (p, s) && matchesType (p, typeFilter)) ? 1 : 0;
+            return n;
+        }
         int countType (int t) const { int n = 0; for (auto& p : cat.plugins) n += matchesType (p, t) ? 1 : 0; return n; }
         bool visible (const Plugin& p) const { return matchesStatus (p, statusFilter) && matchesType (p, typeFilter) && matchesSearch (p); }
         template <typename F> std::vector<int> visibleWith (F f) const
@@ -912,7 +1080,8 @@ namespace pm
         bool isQueued (const String& repo) const { const ScopedLock sl (qLock); for (auto& q : queue) if (q.repo == repo) return true; return false; }
 
         //------------------------------------------------------------------ liste des fiches
-        struct Item { Rectangle<int> r; int plugin = -1; String family; };
+        struct Item { Rectangle<int> r; int plugin = -1; String family; int upd = -1; String title; };
+        static constexpr int rowH = 68;
         std::vector<Item> items;
         static constexpr int gap = 10, minCard = 240, pad = 7;   // 240 : place pour Notice + Changelog
         static int cardH (int cw) { return (cw - 2 * pad) + pad + 106; }
@@ -924,9 +1093,32 @@ namespace pm
         static Rectangle<float> changelogRect (Rectangle<int> c) { return pillRect (c).withTrimmedLeft (noticeW + pillGap); }
         static Rectangle<float> starRect (Rectangle<int> c) { auto s = screenRect (c).toFloat(); return { s.getX() + 5.0f, s.getY() + 5.0f, 20.0f, 20.0f }; }
 
+        void layoutUpdates()
+        {
+            const int w = jmax (300, viewport.getWidth() - 14);
+            int y = 0;
+            String day;
+            for (int k = 0; k < (int) updates.size(); ++k)
+            {
+                const auto& u = updates[(size_t) k];
+                if (! updVisible (u)) continue;
+                if (dayKey (u.when) != day)
+                {
+                    day = dayKey (u.when);
+                    Item h; h.r = { 0, y, w, 38 }; h.title = u.when.formatted ("%A %d %B %Y"); items.push_back (h);
+                    y += 38;
+                }
+                Item it; it.r = { 0, y, w, rowH }; it.plugin = u.plugin; it.upd = k; items.push_back (it);
+                y += rowH + 6;
+            }
+            list.setSize (w, jmax (y + 16, 10));
+            list.repaint();
+        }
+
         void layoutList()
         {
             items.clear();
+            if (statusFilter == 4) { layoutUpdates(); return; }
             const int w = jmax (300, viewport.getWidth() - 14);
             const int cols = jmax (1, (w + gap) / (minCard + gap));
             const int cw = (w - (cols - 1) * gap) / cols, ch = cardH (cw);
@@ -953,6 +1145,26 @@ namespace pm
             list.repaint();
         }
 
+        // vignettes mises a l'echelle une seule fois (et non a chaque image) : defilement fluide
+        mutable std::map<String, Image> thumbCache;
+        void drawThumb (Graphics& g, const Plugin& p, Rectangle<float> box) const
+        {
+            if (! p.image.isValid()) return;
+            const float sc = Desktop::getInstance().getGlobalScaleFactor() * (float) Desktop::getInstance().getDisplays().getPrimaryDisplay()->scale;
+            const auto fit = RectanglePlacement (RectanglePlacement::centred).appliedTo (Rectangle<float> (0, 0, (float) p.image.getWidth(), (float) p.image.getHeight()), box);
+            const int w = jmax (1, roundToInt (fit.getWidth() * sc)), h = jmax (1, roundToInt (fit.getHeight() * sc));
+            const auto key = p.repo + "@" + String (w) + "x" + String (h) + "#" + String ((pointer_sized_int) p.image.getPixelData().get());
+            auto it = thumbCache.find (key);
+            if (it == thumbCache.end())
+            {
+                for (auto i = thumbCache.begin(); i != thumbCache.end();)               // anciennes tailles de ce plugin
+                    i = i->first.startsWith (p.repo + "@") ? thumbCache.erase (i) : std::next (i);
+                it = thumbCache.emplace (key, p.image.rescaled (w, h, Graphics::highResamplingQuality)).first;
+            }
+            g.setImageResamplingQuality (Graphics::mediumResamplingQuality);
+            g.drawImage (it->second, fit);
+        }
+
         struct List : public Component
         {
             ManagerView* owner = nullptr;
@@ -970,6 +1182,16 @@ namespace pm
                 for (auto& it : o.items)
                 {
                     if (! it.r.intersects (clip)) continue;
+                    if (it.plugin < 0 && it.title.isNotEmpty())
+                    {
+                        const float cy = it.r.getY() + 23.0f;
+                        g.setColour (kAccent); g.fillEllipse (6.0f, cy - 3.5f, 7.0f, 7.0f);
+                        const auto hf = pf (o.fo.bold, 11.5f).withExtraKerningFactor (0.14f);
+                        g.setFont (hf); g.setColour (kDim);
+                        g.drawText (it.title.toUpperCase(), Rectangle<float> (20.0f, cy - 9.0f, 600.0f, 18.0f), Justification::centredLeft);
+                        continue;
+                    }
+                    if (it.upd >= 0) { paintUpdRow (g, it); continue; }
                     if (it.plugin < 0)
                     {
                         const auto* f = o.cat.family (it.family);
@@ -1000,13 +1222,11 @@ namespace pm
                         g.setColour (Colour (0xff06080b)); g.fillRect (sr);
                         if (p.image.isValid())
                         {
-                            g.setImageResamplingQuality (Graphics::highResamplingQuality);
                             g.setOpacity (inst ? 1.0f : 0.4f);
-                            g.drawImage (p.image, sr.reduced (sr.getWidth() * 0.06f), RectanglePlacement::centred);
+                            o.drawThumb (g, p, sr.reduced (sr.getWidth() * 0.06f));
                             g.setOpacity (1.0f);
                         }
                     }
-                    Ico::star (g, starRect (it.r), o.favorites.contains (p.repo), hot && hotBtn == 4);
                     if (upd)
                     {
                         const auto lab = "UPDATE v" + p.latestVersion();
@@ -1091,16 +1311,48 @@ namespace pm
                 }
             }
 
+            void paintUpdRow (Graphics& g, const Item& it)
+            {
+                auto& o = *owner;
+                const auto& u = o.updates[(size_t) it.upd];
+                const auto& p = o.cat.plugins[(size_t) u.plugin];
+                const bool hot = hover == it.plugin && hotBtn == 100 + it.upd;
+                const auto c = it.r.toFloat();
+                g.setColour (hot ? kHover.brighter (0.06f) : kHover); g.fillRoundedRectangle (c, 10.0f);
+                // vignette
+                const Rectangle<float> th (c.getX() + 8.0f, c.getY() + 6.0f, 96.0f, c.getHeight() - 12.0f);
+                g.setColour (Colour (0xff06080b)); g.fillRoundedRectangle (th, 6.0f);
+                if (p.image.isValid()) o.drawThumb (g, p, th.reduced (4.0f));
+                // nom et type de mise a jour
+                const float x = th.getRight() + 16.0f;
+                g.setColour (kText); g.setFont (pf (o.fo.med, 15.0f));
+                const float nw = GlyphArrangement::getStringWidth (pf (o.fo.med, 15.0f), p.name);
+                g.drawText (p.name, Rectangle<float> (x, c.getY() + 12.0f, nw + 4.0f, 22.0f), Justification::centredLeft);
+                const String kind = u.notice ? "NOTICE" : "VST3";
+                const auto kf = pf (o.fo.bold, 9.5f).withExtraKerningFactor (0.1f);
+                const float kw = GlyphArrangement::getStringWidth (kf, kind) + 14.0f;
+                const Rectangle<float> kr (x + nw + 12.0f, c.getY() + 15.0f, kw, 17.0f);
+                g.setColour ((u.notice ? kOrange : kAccent).withAlpha (0.18f)); g.fillRoundedRectangle (kr, 8.5f);
+                g.setColour (u.notice ? kOrange : kAccent); g.setFont (kf); g.drawText (kind, kr, Justification::centred);
+                // versions
+                g.setFont (pf (o.fo.reg, 13.0f));
+                const String v = u.from.isNotEmpty() ? "v" + u.from + "   " + String::charToString ((juce_wchar) 0x2192) + "   v" + u.to : "v" + u.to;
+                g.setColour (kDim); g.drawText (v, Rectangle<float> (x, c.getY() + 36.0f, 400.0f, 20.0f), Justification::centredLeft);
+                // date et heure a droite
+                g.setFont (pf (o.fo.reg, 12.5f)); g.setColour (kDim);
+                g.drawText (u.when.formatted ("%d/%m/%Y  %H:%M"), Rectangle<float> (c.getRight() - 220.0f, c.getY(), 200.0f, c.getHeight()), Justification::centredRight);
+            }
+
             std::pair<int, int> hit (Point<int> pos) const
             {
                 for (auto& it : owner->items)
                 {
                     if (it.plugin < 0 || ! it.r.contains (pos)) continue;
+                    if (it.upd >= 0) return { it.plugin, 100 + it.upd };
                     const auto pf = pos.toFloat();
                     for (int k = 0; k < 3; ++k) if (btnCentre (it.r, k).getDistanceFrom (pf) <= 13.0f) return { it.plugin, k };
                     if (noticeRect (it.r).contains (pf)) return { it.plugin, 3 };
                     if (changelogRect (it.r).contains (pf)) return { it.plugin, 5 };
-                    if (starRect (it.r).expanded (2.0f).contains (pf)) return { it.plugin, 4 };
                     return { it.plugin, -1 };
                 }
                 return { -1, -1 };
@@ -1130,6 +1382,11 @@ namespace pm
             else if (btn == 2 && p.isInstalled() && current() != p.repo) askUninstall (i);
             else if (btn == 3 && p.notice.isNotEmpty()) openOnServer (p.notice);
             else if (btn == 5 && p.hasChangelog()) showChangelog (i);
+            else if (btn >= 100 && btn - 100 < (int) updates.size())             // ligne de la rubrique Updated
+            {
+                if (updates[(size_t) (btn - 100)].notice) { if (p.notice.isNotEmpty()) openOnServer (p.notice); }
+                else if (p.hasChangelog()) showChangelog (i);
+            }
             else if (btn == 4)
             {
                 if (favorites.contains (p.repo)) favorites.removeString (p.repo); else favorites.add (p.repo);
@@ -1171,7 +1428,6 @@ namespace pm
             addItem (m, 3, "Open the notice", icoInfo, p.notice.isNotEmpty());
             addItem (m, 5, "Open the changelog", icoInfo, p.hasChangelog());
             addItem (m, 4, "Show in folder", icoLoad, p.isInstalled());
-            addItem (m, 6, favorites.contains (p.repo) ? "Remove from favorites" : "Add to favorites", icoPreset);
             m.showMenuAsync (PopupMenu::Options().withMousePosition(), [sp = SafePointer<ManagerView> (this), i] (int r)
             {
                 if (sp == nullptr || r <= 0) return;
@@ -1346,13 +1602,33 @@ namespace pm
                         if (t.isNotEmpty()) break;
                     }
                     if (t.isEmpty()) setServerFallback ({});
+                    // vignettes publiees sur GitHub (depot Backline, catalog/img) : prioritaires sur celles du NAS
+                    std::map<String, String> ghImg;
+                    {
+                        auto idx = JSON::parse (Net::getText (Net::noCache (kGhRaw + "catalog/img/index.json"), 10000));
+                        if (auto* o = idx.getDynamicObject()) for (auto& kv : o->getProperties()) ghImg[kv.name.toString()] = kv.value.toString();
+                    }
                     Catalog c;
+                    if (t.isEmpty() || ! c.parse (t)) c.loadLocal();
+                    for (auto& p : c.plugins)
+                    {
+                        const auto stem = p.repo.replaceCharacter (' ', '-');
+                        auto it = ghImg.find (stem);
+                        if (it == ghImg.end() || stopFlag) continue;
+                        const auto img = Catalog::imageCache().getChildFile (p.repo + ".jpg");
+                        const auto hashFile = Catalog::imageCache().getChildFile (p.repo + ".hash");
+                        if (hashFile.loadFileAsString().trim() != "gh:" + it->second
+                            && Net::getFile (kGhRaw + "catalog/img/" + URL::addEscapeChars (stem, false) + ".jpg?v=" + it->second, img))
+                        { hashFile.replaceWithText ("gh:" + it->second); newImages = true; }
+                    }
+                    c = Catalog();
                     if (t.isNotEmpty() && c.parse (t))
                     {
                         json = t; names.clear();
                         for (auto& p : c.plugins)
                         {
                             names.add (p.repo);
+                            if (ghImg.count (p.repo.replaceCharacter (' ', '-')) > 0) continue;     // vignette GitHub
                             const auto img = Catalog::imageCache().getChildFile (p.repo + ".jpg");
                             const auto hashFile = Catalog::imageCache().getChildFile (p.repo + ".hash");
                             const auto url = "img/" + p.repo + ".jpg";
@@ -1378,6 +1654,7 @@ namespace pm
                 }
                 // versions GitHub : derniere Release qui contient le zip Windows ou macOS de chaque VST3
                 std::map<String, std::pair<String, String>> gh;
+                std::map<String, std::vector<Net::GhRelease>> hist;
                 {
                     Catalog c;
                     if (! (json.isNotEmpty() && c.parse (json))) c.loadLocal();
@@ -1387,18 +1664,21 @@ namespace pm
                     {
                         const auto key = p.repo;
                         const auto t = ghTarget (p);
-                        pool.addJob ([this, key, t, &gh, &ghLock]
+                        pool.addJob ([this, key, t, &gh, &hist, &ghLock]
                         {
                             if (stopFlag) return;
-                            const auto r = Net::ghLatestAsset (t.repo, t.asset);
-                            if (r.first.isNotEmpty()) { const ScopedLock l (ghLock); gh[key] = r; }
+                            std::vector<Net::GhRelease> h;
+                            const auto r = Net::ghLatestAsset (t.repo, t.asset, &h);
+                            const ScopedLock l (ghLock);
+                            if (r.first.isNotEmpty()) gh[key] = r;
+                            if (! h.empty()) hist[key] = h;
                         });
                     }
                     while (pool.getNumJobs() > 0 && ! stopFlag) Thread::sleep (50);
                     pool.removeAllJobs (true, 2000);
                 }
                 const auto app = stopFlag ? String() : cleanVersion (Net::serverText ("app/version.txt").trim());
-                MessageManager::callAsync ([sp = self, json, tags, gh, app, newImages]
+                MessageManager::callAsync ([sp = self, json, tags, gh, hist, app, newImages]
                 {
                     if (sp == nullptr) return;
                     if (json.isNotEmpty() && json != Catalog::cacheFile().loadFileAsString())
@@ -1422,6 +1702,16 @@ namespace pm
                         }
                     }
                     sp->ghChecked = okGh;
+                    // historique : on fusionne avec celui deja connu (le flux ne donne que les 10 dernieres Releases)
+                    for (auto& [k, v] : hist)
+                    {
+                        auto& known = sp->ghHistory[k];
+                        for (auto& r : v)
+                            if (std::none_of (known.begin(), known.end(), [&] (auto& x) { return x.tag == r.tag; })) known.push_back (r);
+                    }
+                    if (! hist.empty()) sp->saveHistory();
+                    sp->recordNotices();
+                    sp->rebuildUpdates();
                     sp->appLatest = app;
                     sp->checking = false;
                     sp->checkedAt = Time::getCurrentTime();
