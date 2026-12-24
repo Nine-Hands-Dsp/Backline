@@ -1064,7 +1064,12 @@ namespace pm
         int countStatus (int s) const
         {
             int n = 0;
-            if (s == 4) { for (auto& u : updates) n += (matchesType (cat.plugins[(size_t) u.plugin], typeFilter)) ? 1 : 0; return n; }
+            if (s == 4)          // rubrique Updated : seulement les mises a jour du jour
+            {
+                const auto today = dayKey (Time::getCurrentTime());
+                for (auto& u : updates) n += (dayKey (u.when) == today && matchesType (cat.plugins[(size_t) u.plugin], typeFilter)) ? 1 : 0;
+                return n;
+            }
             for (auto& p : cat.plugins) n += (matchesStatus (p, s) && matchesType (p, typeFilter)) ? 1 : 0;
             return n;
         }

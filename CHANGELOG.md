@@ -1,5 +1,8 @@
 # Backline – historique des modifications
 
+## 1.6.2 (24 déc. 2026)
+- Rubrique Updated : le nombre affiché est celui des mises à jour du jour (la liste garde tout l'historique).
+
 ## 1.6.1 (24 déc. 2026)
 - Mise à jour automatique de Backline : la nouvelle version est cherchée aussi dans les Releases GitHub du dépôt Backline (plus seulement dans app/ du NAS) ; la plus récente des deux est téléchargée, installée, puis Backline se ferme et se relance.
 
