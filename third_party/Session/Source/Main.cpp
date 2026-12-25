@@ -1,4 +1,6 @@
 #include "SessionView.h"
+#include "AppUpdate.h"
+#include <thread>
 #include "BinaryData.h"
 
 // Session (NINE HANDS | DSP) : application autonome Windows / macOS
@@ -22,7 +24,9 @@ namespace
         if (auto* d = resource ("Poppins-Bold.ttf", n)) f.bold = juce::Typeface::createSystemTypefaceFor (d, (size_t) n);
         std::unique_ptr<juce::Drawable> logo;
         if (auto* d = resource ("NineHands_LogoPP_v003_FullWhite.svg", n)) logo = juce::Drawable::createFromImageData (d, (size_t) n);
-        return new nhs::SessionView (f, true, std::move (logo));
+        auto* v = new nhs::SessionView (f, true, std::move (logo));
+        v->appVersion = APP_VERSION;
+        return v;
     }
 
     juce::File fileArgument (const juce::String& cmd)
@@ -41,7 +45,8 @@ class SessionApp : public juce::JUCEApplication
 public:
     const juce::String getApplicationName() override { return "Session"; }
     const juce::String getApplicationVersion() override { return APP_VERSION; }
-    bool moreThanOneInstanceAllowed() override { return false; }
+    // juste apres une mise a jour, l'ancienne version est encore en train de se fermer
+    bool moreThanOneInstanceAllowed() override { return getCommandLineParameters().contains ("--after-update"); }
 
     void initialise (const juce::String& cmd) override
     {
@@ -65,10 +70,22 @@ public:
             return;
         }
        #endif
+        nhs::update::cleanAfterUpdate();
         window = std::make_unique<MainWindow>();
         if (auto f = fileArgument (cmd); f.existsAsFile()) view()->openPath (f);
+        if (cmd.contains ("--after-update"))
+        {
+            view()->setUpdateChip ("Updated to v" + juce::String (APP_VERSION), false);
+            juce::Timer::callAfterDelay (8000, [this] { if (view() != nullptr && view()->updateChipText().startsWith ("Updated")) view()->setUpdateChip ({}, false); });
+        }
+        checkForUpdate();
     }
-    void shutdown() override { window = nullptr; snapshot = nullptr; }
+    void shutdown() override
+    {
+        stopUpdate = true;
+        if (updater.joinable()) updater.join();
+        window = nullptr; snapshot = nullptr;
+    }
     void systemRequestedQuit() override { quit(); }
     void anotherInstanceStarted (const juce::String& cmd) override
     {
@@ -94,6 +111,51 @@ public:
     };
 
 private:
+    //------------------------------------------------------------------ mise a jour de l'application
+    std::thread updater;
+    std::atomic<bool> stopUpdate { false };
+    nhs::update::Latest available;
+
+    void checkForUpdate()
+    {
+        updater = std::thread ([this]
+        {
+            const auto l = nhs::update::latest();
+            if (stopUpdate || l.version.isEmpty() || nhs::compareVersions (l.version, APP_VERSION) <= 0) return;
+            juce::MessageManager::callAsync ([this, l]
+            {
+                if (view() == nullptr) return;
+                available = l;
+                view()->onUpdate = [this] { startUpdate(); };
+                view()->setUpdateChip ("Update to v" + l.version, true);
+            });
+        });
+    }
+
+    void startUpdate()
+    {
+        if (available.url.isEmpty() || view() == nullptr) return;
+        if (updater.joinable()) updater.join();
+        view()->setUpdateChip ("Updating...", false);
+        const auto url = available.url;
+        updater = std::thread ([this, url]
+        {
+            juce::String err; juce::File target;
+            const bool ok = nhs::update::install (url, [this] (float f)
+            {
+                juce::MessageManager::callAsync ([this, f] { if (view() != nullptr) view()->setUpdateChip ("Updating...  " + juce::String (juce::roundToInt (f * 100.0f)) + " %", false, f); });
+            }, stopUpdate, err, target);
+            juce::MessageManager::callAsync ([this, ok, err, target]
+            {
+                if (ok && nhs::update::relaunchApp (target)) { quit(); return; }
+                if (view() == nullptr) return;
+                view()->setUpdateChip ("Update failed - retry", true);
+                if (err.isNotEmpty())
+                    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Session", err);
+            });
+        });
+    }
+
     std::unique_ptr<MainWindow> window;
     std::unique_ptr<juce::Component> snapshot;
     nhs::SessionView* view() { return window != nullptr ? dynamic_cast<nhs::SessionView*> (window->getContentComponent()) : nullptr; }

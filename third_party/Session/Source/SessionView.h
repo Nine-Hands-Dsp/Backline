@@ -3,6 +3,8 @@
 // Session de Backline. Style de Backline : fond graphite, cartes, accent bleu d'Octopus, police Poppins.
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "SessionCore.h"
+#include <algorithm>
+#include <cmath>
 #include <thread>
 #include <mutex>
 #include <map>
@@ -69,6 +71,17 @@ namespace nhs
         std::function<void()> onOpenPlugins;                  // Backline : aller a l'onglet Plugins
 
         void refreshPluginStatus() { readVersions(); repaint(); }
+
+        // application seule : pastille de mise a jour dans l'en-tete (texte vide : pas de mise a jour)
+        std::function<void()> onUpdate;
+        String appVersion;
+        const String& updateChipText() const { return updateText; }
+        void setUpdateChip (const String& text, bool clickable, float progress = 0.0f)
+        {
+            if (text == updateText && clickable == updateClickable && std::abs (progress - updateProgress) < 0.01f) return;
+            updateText = text; updateClickable = clickable; updateProgress = progress;
+            repaint (0, 0, getWidth(), headerH);
+        }
         void openPath (const File& f)
         {
             if (f.hasFileExtension ("rpp")) chooseProject (f);
@@ -87,7 +100,6 @@ namespace nhs
             if (dragOver)
             {
                 g.setColour (ui::accent.withAlpha (0.10f)); g.fillRect (getLocalBounds());
-                g.setColour (ui::accent); g.drawRect (getLocalBounds(), 2);
             }
         }
 
@@ -119,7 +131,11 @@ namespace nhs
         File namFolder, irFolder, projFolder;
         bool openReaper = true, addPresets = true, includeMedia = true;
         std::map<String, String> versions;     // version installee des plugins du fichier ouvert (lue une fois)
-        int missingPlugins = 0;
+        int missingPlugins = 0, missingOther = 0;     // NINE HANDS | DSP absents ou trop anciens, autres marques absentes
+        String updateText; bool updateClickable = false; float updateProgress = 0.0f;
+        Time analysedAt;                     // date du .rpp analyse (nouvelle analyse s'il est enregistre de nouveau)
+        int tick = 0;
+        String footerKey;                    // dernier etat dessine du pied (pas de redessin inutile)
 
         // travail en cours
         std::thread worker;
@@ -165,7 +181,6 @@ namespace nhs
         void cardFrame (Graphics& g, Rectangle<float> r, const char* ico, const String& title, const String& sub)
         {
             g.setColour (ui::card); g.fillRoundedRectangle (r, 12.0f);
-            g.setColour (ui::border); g.drawRoundedRectangle (r.reduced (0.5f), 12.0f, 1.0f);
             auto t = r.reduced (22.0f, 18.0f);
             auto head = t.removeFromTop (30.0f);
             const auto ib = Rectangle<float> (30.0f, 30.0f).withPosition (head.getX(), head.getY());
@@ -185,15 +200,13 @@ namespace nhs
             g.drawText (label.toUpperCase(), r.removeFromTop (18.0f), Justification::centredLeft, false);
             auto fr = r.removeFromTop (36.0f);
             const bool h = hot == id;
-            g.setColour (ui::field); g.fillRoundedRectangle (fr, 7.0f);
-            g.setColour (h ? ui::accent.withAlpha (0.6f) : ui::border); g.drawRoundedRectangle (fr.reduced (0.5f), 7.0f, 1.0f);
+            g.setColour (h ? ui::field.brighter (0.07f) : ui::field); g.fillRoundedRectangle (fr, 7.0f);
             ui::icon (g, ico, Rectangle<float> (17.0f, 17.0f).withPosition (fr.getX() + 11.0f, fr.getCentreY() - 8.5f), ui::accent);
             const auto bf = pf (fo.reg, 11.5f);
             const float bw = sw (bf, button) + 26.0f;
             const auto br = Rectangle<float> (bw, 24.0f).withPosition (fr.getRight() - bw - 6.0f, fr.getCentreY() - 12.0f);
-            g.setColour (h ? ui::field.brighter (0.15f) : Colour (0xff232a34)); g.fillRoundedRectangle (br, 12.0f);
-            g.setColour (h ? ui::accent.withAlpha (0.6f) : ui::border); g.drawRoundedRectangle (br.reduced (0.5f), 12.0f, 1.0f);
-            g.setColour (ui::text); g.setFont (bf); g.drawText (button, br, Justification::centred);
+            g.setColour (h ? ui::accent.withAlpha (0.22f) : Colour (0xff262d38)); g.fillRoundedRectangle (br, 12.0f);
+            g.setColour (h ? ui::accent : ui::text); g.setFont (bf); g.drawText (button, br, Justification::centred);
             auto tr = Rectangle<float> (fr.getX() + 36.0f, fr.getY(), br.getX() - fr.getX() - 44.0f, fr.getHeight());
             if (clearId.isNotEmpty() && f != File())
             {
@@ -242,7 +255,8 @@ namespace nhs
             struct S { const char* ico; String v, l; };
             std::vector<S> items {
                 { ui::icoPlug, String ((int) s.plugins.size()), String ("plugins") },
-                { ui::icoAudio, String (s.media), s.media == 1 ? "audio file" : "audio files" },
+                { ui::icoAudio, String (s.media), s.subprojects > 0 ? "audio + " + String (s.subprojects) + (s.subprojects == 1 ? " subproject" : " subprojects")
+                                                                    : String (s.media == 1 ? "audio file" : "audio files") },
                 { ui::icoAmp, String (s.nam), s.nam == 1 ? "NAM capture" : "NAM captures" },
                 { ui::icoCab, String (s.ir), s.ir == 1 ? "IR" : "IRs" },
                 { ui::icoPreset, String (s.presets), s.presets == 1 ? "preset" : "presets" },
@@ -251,7 +265,11 @@ namespace nhs
             for (int i = 0; i < (int) items.size(); ++i)
             {
                 const auto cell = Rectangle<float> (r.getX() + (float) (i % 3) * (cw + gap), r.getY() + (float) (i / 3) * (ch + gap), cw, ch);
-                stat (g, cell, items[(size_t) i].ico, items[(size_t) i].v, items[(size_t) i].l);
+                // medias introuvables : la case passe en orange
+                if (i == 1 && s.missingMedia > 0)
+                    stat (g, cell, items[1].ico, String (s.media) + "  (" + String (s.missingMedia) + " missing)", items[1].l, ui::orange);
+                else
+                    stat (g, cell, items[(size_t) i].ico, items[(size_t) i].v, items[(size_t) i].l);
             }
             r.removeFromTop (2 * ch + gap + 14.0f);
         }
@@ -282,7 +300,6 @@ namespace nhs
         {
             const bool h = hot == id && enabled;
             g.setColour (enabled ? (h ? ui::accent.brighter (0.12f) : ui::accent) : ui::field); g.fillRoundedRectangle (r, 8.0f);
-            if (! enabled) { g.setColour (ui::border); g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, 1.0f); }
             const auto f = pf (fo.med, 14.0f);
             const float w = sw (f, label) + 28.0f;
             const auto c = enabled ? ui::ink : ui::faint.brighter (0.3f);
@@ -295,8 +312,7 @@ namespace nhs
         void checkbox (Graphics& g, Rectangle<float> r, bool on, const String& label, const String& id)
         {
             const auto b = Rectangle<float> (18.0f, 18.0f).withPosition (r.getX(), r.getCentreY() - 9.0f);
-            g.setColour (on ? ui::accent : ui::field); g.fillRoundedRectangle (b, 4.0f);
-            g.setColour (on ? ui::accent : (hot == id ? ui::accent.withAlpha (0.6f) : ui::faint)); g.drawRoundedRectangle (b.reduced (0.5f), 4.0f, 1.2f);
+            g.setColour (on ? ui::accent : (hot == id ? ui::faint.brighter (0.25f) : ui::faint)); g.fillRoundedRectangle (b, 4.0f);
             if (on)
             {
                 Path p; p.startNewSubPath (b.getX() + 4.5f, b.getCentreY() + 0.3f); p.lineTo (b.getX() + 7.6f, b.getCentreY() + 3.3f); p.lineTo (b.getRight() - 4.3f, b.getY() + 5.2f);
@@ -324,14 +340,32 @@ namespace nhs
             }
             g.setColour (ui::text); g.setFont (pf (fo.bold, 21.0f));
             g.drawText ("SESSION", Rectangle<float> (x, hr.getY(), 200.0f, hr.getHeight()), Justification::centredLeft, false);
-            const auto chip = Rectangle<float> (150.0f, 24.0f).withPosition (hr.getRight() - 150.0f, hr.getCentreY() - 12.0f);
-            g.setColour (ui::accent); g.drawRoundedRectangle (chip.reduced (0.5f), 12.0f, 1.0f);
-            g.setFont (pf (fo.reg, 11.5f));
-           #if JUCE_MAC
-            g.drawText ("macOS  -  REAPER", chip, Justification::centred);
-           #else
-            g.drawText ("Windows  -  REAPER", chip, Justification::centred);
-           #endif
+            // a droite : mise a jour disponible (application seule), sinon systeme et version
+            g.setFont (pf (fo.med, 11.5f));
+            if (updateText.isNotEmpty())
+            {
+                const float w = sw (pf (fo.med, 11.5f), updateText) + 30.0f;
+                const auto chip = Rectangle<float> (w, 26.0f).withPosition (hr.getRight() - w, hr.getCentreY() - 13.0f);
+                const bool h = hot == "appUpdate" && updateClickable;
+                g.setColour (updateClickable ? (h ? ui::accent.brighter (0.12f) : ui::accent) : ui::accent.withAlpha (0.16f)); g.fillRoundedRectangle (chip, 13.0f);
+                if (! updateClickable && updateProgress > 0.0f)
+                { g.setColour (ui::accent.withAlpha (0.45f)); g.fillRoundedRectangle (chip.withWidth (jmax (26.0f, chip.getWidth() * updateProgress)), 13.0f); }
+                g.setColour (updateClickable ? ui::ink : ui::text); g.drawText (updateText, chip, Justification::centred);
+                if (updateClickable) zone ("appUpdate", chip);
+            }
+            else
+            {
+               #if JUCE_MAC
+                const String sys = "macOS";
+               #else
+                const String sys = "Windows";
+               #endif
+                const String t = sys + "  -  REAPER  -  v" + appVersion;
+                const float w = sw (pf (fo.med, 11.5f), t) + 30.0f;
+                const auto chip = Rectangle<float> (w, 26.0f).withPosition (hr.getRight() - w, hr.getCentreY() - 13.0f);
+                g.setColour (ui::field); g.fillRoundedRectangle (chip, 13.0f);
+                g.setColour (ui::dim); g.drawText (t, chip, Justification::centred);
+            }
         }
 
         //------------------------------------------------------------------ carte export
@@ -367,8 +401,7 @@ namespace nhs
                     auto row = r.removeFromTop (46.0f);
                     r.removeFromTop (6.0f);
                     const String id = "recent" + String (i);
-                    g.setColour (hot == id ? ui::field.brighter (0.06f) : ui::field); g.fillRoundedRectangle (row, 8.0f);
-                    if (hot == id) { g.setColour (ui::accent.withAlpha (0.5f)); g.drawRoundedRectangle (row.reduced (0.5f), 8.0f, 1.0f); }
+                    g.setColour (hot == id ? ui::field.brighter (0.09f) : ui::field); g.fillRoundedRectangle (row, 8.0f);
                     ui::icon (g, ui::icoProject, Rectangle<float> (18.0f, 18.0f).withPosition (row.getX() + 13.0f, row.getCentreY() - 9.0f), ui::accent);
                     g.setColour (ui::text); g.setFont (pf (fo.med, 13.0f));
                     g.drawText (recent[i].getFileNameWithoutExtension(), row.withTrimmedLeft (42.0f).withTrimmedRight (110.0f).withHeight (26.0f).translated (0, 3.0f), Justification::centredLeft, true);
@@ -417,6 +450,8 @@ namespace nhs
         {
             std::vector<const PluginUse*> nh, other;
             for (auto& p : s.plugins) (p.nineHands() ? nh : other).push_back (&p);
+            // plugins absents de REAPER en premier
+            std::stable_sort (other.begin(), other.end(), [] (const PluginUse* a, const PluginUse* b) { return (a->installed == 0) > (b->installed == 0); });
             if (nh.empty() && other.empty()) return;
             g.setColour (ui::dim); g.setFont (pf (fo.med, 11.0f));
             auto head = r.removeFromTop (18.0f);
@@ -429,10 +464,14 @@ namespace nhs
                                  + (onOpenPlugins ? "Plugins tab" : "Get Backline");
                 const float w = sw (f, act) + 24.0f;
                 const auto lr = Rectangle<float> (head.getRight() - w, head.getCentreY() - 11.0f, w, 22.0f);
-                g.setColour (hot == "getPlugins" ? ui::orange.withAlpha (0.25f) : ui::orange.withAlpha (0.12f)); g.fillRoundedRectangle (lr, 11.0f);
-                g.setColour (ui::orange); g.drawRoundedRectangle (lr.reduced (0.5f), 11.0f, 1.0f);
-                g.setFont (f); g.drawText (act, lr, Justification::centred);
+                g.setColour (hot == "getPlugins" ? ui::orange.withAlpha (0.30f) : ui::orange.withAlpha (0.16f)); g.fillRoundedRectangle (lr, 11.0f);
+                g.setColour (ui::orange); g.setFont (f); g.drawText (act, lr, Justification::centred);
                 zone ("getPlugins", lr);
+            }
+            else if (withStatus && missingOther > 0)
+            {
+                g.setColour (ui::orange); g.setFont (pf (fo.med, 11.5f));
+                g.drawText (String (missingOther) + (missingOther == 1 ? " plugin is" : " plugins are") + " not installed in REAPER", head, Justification::centredRight, false);
             }
             r.removeFromTop (8.0f);
             // pastilles sur plusieurs lignes
@@ -447,26 +486,27 @@ namespace nhs
                     const auto it = versions.find (p.name);
                     const auto v = it != versions.end() ? it->second : String();
                     if (v.isEmpty()) { tag = "missing"; tc = ui::red; }
-                    else if (p.version.isNotEmpty() && v != "?" && compareVersions (v, p.version) < 0) { tag = "v" + v + " - update"; tc = ui::orange; }
+                    else if (needsUpdate (p, v)) { tag = "v" + v + " - update"; tc = ui::orange; }
                     else { tag = v != "?" ? "v" + v : String ("installed"); tc = ui::green; }
                 }
+                else if (withStatus && p.installed == 0) { tag = "not in REAPER"; tc = ui::red; }
                 else if (p.nineHands()) { if (p.version.isNotEmpty()) tag = "v" + p.version; }
                 else tag = p.vendor.isNotEmpty() ? p.vendor : p.format;
                 const auto fn = pf (fo.med, 12.0f), ft = pf (fo.reg, 11.0f);
-                const float w = sw (fn, p.name) + (tag.isNotEmpty() ? sw (ft, tag) + 12.0f : 0.0f) + 26.0f + (p.nineHands() ? 12.0f : 0.0f);
+                const float w = sw (fn, p.name) + (tag.isNotEmpty() ? sw (ft, tag) + 12.0f : 0.0f) + 26.0f + (p.nineHands() || (withStatus && p.installed == 0) ? 12.0f : 0.0f);
                 const float px = x, py = y;
                 if (x + w > r.getRight()) { x = r.getX(); y += h + 6.0f; }
                 if (y + h > maxY) { x = px; y = py; return false; }
                 const auto c = Rectangle<float> (x, y, w, h);
-                g.setColour (ui::field); g.fillRoundedRectangle (c, h * 0.5f);
-                g.setColour (p.nineHands() ? ui::accent.withAlpha (0.35f) : ui::border); g.drawRoundedRectangle (c.reduced (0.5f), h * 0.5f, 1.0f);
+                g.setColour (p.nineHands() ? ui::accent.withAlpha (0.10f) : ui::field); g.fillRoundedRectangle (c, h * 0.5f);
                 float tx = c.getX() + 13.0f;
-                if (p.nineHands()) { g.setColour (withStatus ? tc : ui::accent); g.fillEllipse (tx, c.getCentreY() - 3.0f, 6.0f, 6.0f); tx += 12.0f; }
+                const bool dot = p.nineHands() || (withStatus && p.installed == 0);
+                if (dot) { g.setColour (withStatus ? tc : ui::accent); g.fillEllipse (tx, c.getCentreY() - 3.0f, 6.0f, 6.0f); tx += 12.0f; }
                 g.setColour (p.nineHands() ? ui::text : ui::dim); g.setFont (fn);
                 g.drawText (p.name, Rectangle<float> (tx, c.getY(), sw (fn, p.name) + 2.0f, h), Justification::centredLeft, false);
                 if (tag.isNotEmpty())
                 {
-                    g.setColour (withStatus && p.nineHands() ? tc : ui::faint.brighter (0.5f)); g.setFont (ft);
+                    g.setColour (withStatus && (p.nineHands() || p.installed == 0) ? tc : ui::faint.brighter (0.5f)); g.setFont (ft);
                     g.drawText (tag, Rectangle<float> (tx + sw (fn, p.name) + 8.0f, c.getY(), sw (ft, tag) + 4.0f, h), Justification::centredLeft, false);
                 }
                 x += w + 6.0f;
@@ -517,10 +557,7 @@ namespace nhs
                 auto dz = r;
                 if (dz.getHeight() > 60.0f)
                 {
-                    Path dash; dash.addRoundedRectangle (dz, 10.0f);
-                    PathStrokeType st (1.2f); float d[] = { 6.0f, 5.0f };
-                    Path dashed; st.createDashedStroke (dashed, dash, d, 2);
-                    g.setColour (ui::faint); g.fillPath (dashed);
+                    g.setColour (dragOver ? ui::accent.withAlpha (0.12f) : ui::field.withAlpha (0.6f)); g.fillRoundedRectangle (dz, 10.0f);
                     ui::icon (g, ui::icoDrop, Rectangle<float> (30.0f, 30.0f).withCentre ({ dz.getCentreX(), dz.getCentreY() - 14.0f }), ui::accent, 1.8f);
                     g.setColour (ui::dim); g.setFont (pf (fo.reg, 12.5f));
                     g.drawText ("Drop a .nhsession file here", dz.withTrimmedTop (dz.getHeight() * 0.5f + 6.0f).withHeight (22.0f), Justification::centred, false);
@@ -563,8 +600,7 @@ namespace nhs
                 const auto b = Rectangle<float> (right, fr.getY() + 14.0f, w, 34.0f);
                 right -= 10.0f;
                 const bool h = hot == id;
-                g.setColour (primary ? (h ? ui::accent.brighter (0.1f) : ui::accent) : (h ? ui::field.brighter (0.1f) : ui::field)); g.fillRoundedRectangle (b, 7.0f);
-                if (! primary) { g.setColour (ui::border); g.drawRoundedRectangle (b.reduced (0.5f), 7.0f, 1.0f); }
+                g.setColour (primary ? (h ? ui::accent.brighter (0.1f) : ui::accent) : (h ? ui::field.brighter (0.12f) : ui::field)); g.fillRoundedRectangle (b, 7.0f);
                 g.setColour (primary ? ui::ink : ui::text); g.setFont (f); g.drawText (label, b, Justification::centred);
                 zone (id, b);
             };
@@ -606,6 +642,7 @@ namespace nhs
         {
             if (busy) return;
             project = f; expOk = false; expError = {}; expSum = {};
+            analysedAt = f.getLastModificationTime();
             String err;
             if (analyseProject (f, expSum, err)) expOk = true;
             else expError = err;
@@ -621,15 +658,26 @@ namespace nhs
             repaint();
         }
 
+        // plus ancien que la version du projet, ou trop ancien pour retrouver les captures / IR installees par Session
+        static bool needsUpdate (const PluginUse& p, const String& v)
+        {
+            if (v.isEmpty() || v == "?") return false;
+            if (p.version.isNotEmpty() && compareVersions (v, p.version) < 0) return true;
+            const auto minV = minimumVersionFor (p.name);
+            return minV.isNotEmpty() && compareVersions (v, minV) < 0;
+        }
+
         void readVersions()
         {
-            versions.clear(); missingPlugins = 0;
+            versions.clear(); missingPlugins = 0; missingOther = 0;
+            checkInstalledPlugins (impSum.plugins);
             for (auto& p : impSum.plugins)
             {
-                if (! p.nineHands() || versions.count (p.name) > 0) continue;
+                if (! p.nineHands()) { if (p.installed == 0) ++missingOther; continue; }
+                if (versions.count (p.name) > 0) continue;
                 const auto v = versionOf ? versionOf (p.name) : String();
                 versions[p.name] = v;
-                if (v.isEmpty() || (p.version.isNotEmpty() && v != "?" && compareVersions (v, p.version) < 0)) ++missingPlugins;
+                if (v.isEmpty() || needsUpdate (p, v)) ++missingPlugins;
             }
         }
 
@@ -732,6 +780,7 @@ namespace nhs
             else if (id == "presets") { addPresets = ! addPresets; prefs().setValue ("presets", addPresets); }
             else if (id == "openReaper") { openReaper = ! openReaper; prefs().setValue ("openReaper", openReaper); }
             else if (id == "import") runImport();
+            else if (id == "appUpdate") { if (onUpdate) onUpdate(); return; }
             else if (id == "cancel") stop = true;
             else if (id == "close") { if (onClose) onClose(); return; }
             else if (id == "showProject") lastProject.revealToUser();
@@ -757,7 +806,19 @@ namespace nhs
         void mouseExit (const MouseEvent&) override { if (hot.isNotEmpty()) { hot = {}; repaint(); } }
         void mouseUp (const MouseEvent& e) override { const auto h = hit (e.position); if (h.isNotEmpty() && h == hit (e.mouseDownPosition)) click (h); }
 
-        void timerCallback() override { if (busy) repaint (0, getHeight() - footerH, getWidth(), footerH); }
+        void timerCallback() override
+        {
+            // pied redessine seulement quand son contenu change (pas de scintillement)
+            String key;
+            {
+                std::lock_guard<std::mutex> l (lock);
+                key << (busy ? "1" : "0") << stepText << "|" << status << "|" << roundToInt (prog.load() * 200.0f);
+            }
+            if (key != footerKey) { footerKey = key; repaint (0, getHeight() - footerH, getWidth(), footerH); }
+            // projet enregistre de nouveau dans REAPER : nouvelle analyse (toutes les secondes)
+            if (++tick % 20 == 0 && ! busy && project.existsAsFile() && project.getLastModificationTime() != analysedAt)
+                chooseProject (project);
+        }
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SessionView)
     };

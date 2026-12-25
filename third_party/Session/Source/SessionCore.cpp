@@ -1,6 +1,8 @@
 #include "SessionCore.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_cryptography/juce_cryptography.h>
+#include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 #include <thread>
@@ -219,8 +221,10 @@ namespace nhs
                     const auto t = lines[i].trim();
                     const bool vst = t.startsWith ("<VST "), clap = t.startsWith ("<CLAP "), au = t.startsWith ("<AU ");
                     if (! (vst || clap || au)) continue;
-                    const auto fx = readToken (t, t.indexOfChar (' ')).text;
+                    const auto fxTok = readToken (t, t.indexOfChar (' '));
+                    const auto fx = fxTok.text;
                     auto use = parseFxName (fx);
+                    use.file = readToken (t, fxTok.end).text;
                     if (plugins != nullptr)
                     {
                         bool found = false;
@@ -258,9 +262,42 @@ namespace nhs
             return projectDir.getChildFile (path.replaceCharacter (File::getSeparatorChar() == '/' ? '\\' : '/', File::getSeparatorChar()));
         }
 
-        std::vector<MediaRef> findMedia (const StringArray& lines, const File& projectDir, StringArray& warnings)
+        // fichiers du dossier du projet par nom (pour retrouver un media deplace), construit a la premiere absence
+        struct NameIndex
+        {
+            File root; bool built = false;
+            std::multimap<String, File> byName;
+            File find (const String& fileName)
+            {
+                if (! built)
+                {
+                    built = true;
+                    int seen = 0;
+                    if (root.isDirectory())
+                        for (const auto& e : RangedDirectoryIterator (root, true, "*", File::findFiles))
+                        {
+                            if (++seen > 40000) break;
+                            const auto f = e.getFile();
+                            if (f.hasFileExtension ("reapeaks;rpp-bak;rpp-undo")) continue;
+                            byName.emplace (f.getFileName().toLowerCase(), f);
+                        }
+                }
+                const auto key = fileName.toLowerCase();
+                if (byName.count (key) != 1) return {};       // absent, ou plusieurs fichiers du meme nom : on ne devine pas
+                return byName.find (key)->second;
+            }
+        };
+
+        String fileNameOf (const String& path)
+        {
+            return path.fromLastOccurrenceOf ("/", false, false).fromLastOccurrenceOf ("\\", false, false);
+        }
+
+        std::vector<MediaRef> findMedia (const StringArray& lines, const File& projectDir, StringArray& warnings, int* missing = nullptr, int* relocated = nullptr)
         {
             std::vector<MediaRef> out;
+            NameIndex index;
+            index.root = projectDir;
             int depth = 0;
             std::vector<int> sourceAt;
             for (int i = 0; i < lines.size(); ++i)
@@ -281,8 +318,18 @@ namespace nhs
                 if (sourceAt.empty() || ! t.startsWith ("FILE ")) continue;
                 const auto tok = readToken (t, 4);
                 const auto f = resolveMedia (tok.text, projectDir);
-                if (f.existsAsFile()) out.push_back ({ i, tok.text, f, {} });
-                else if (tok.text.isNotEmpty()) warnings.addIfNotAlreadyThere ("Media not found: " + tok.text);
+                if (f.existsAsFile()) { out.push_back ({ i, tok.text, f, {} }); continue; }
+                if (tok.text.isEmpty()) continue;
+                // deplace dans le dossier du projet ? on le retrouve par son nom
+                if (const auto moved = index.find (fileNameOf (tok.text)); moved.existsAsFile())
+                {
+                    out.push_back ({ i, tok.text, moved, {} });
+                    if (relocated != nullptr) ++*relocated;
+                    warnings.addIfNotAlreadyThere ("Media found in another folder of the project: " + moved.getFileName());
+                    continue;
+                }
+                if (missing != nullptr) ++*missing;
+                warnings.addIfNotAlreadyThere ("Media not found: " + tok.text);
             }
             return out;
         }
@@ -363,6 +410,14 @@ namespace nhs
             return writeWavFloat (f, buf, c.rate) ? f : File();
         }
 
+        // sous-projet (media .rpp) : son texte, ses medias et son rendu (.rpp-PROX)
+        struct SubProject
+        {
+            File rpp, proxy;
+            StringArray lines;
+            std::vector<MediaRef> media;
+        };
+
         struct Plan
         {
             File rpp;
@@ -370,9 +425,48 @@ namespace nhs
             std::vector<PluginUse> plugins;
             std::vector<Capture> captures;
             std::vector<MediaRef> media;
+            std::map<String, SubProject> subs;       // chemin complet du .rpp -> sous-projet
             std::vector<PresetFile> presets;
             StringArray warnings;
+            int missingMedia = 0, relocatedMedia = 0;
         };
+
+        bool isAbsolutePathText (const String& p)
+        {
+            return p.startsWithChar ('/') || p.startsWithChar ('\\') || (p.length() > 2 && p[1] == ':');
+        }
+
+        // chemins absolus propres a l'ordinateur d'origine : dossier d'enregistrement et fichier de rendu
+        void neutralisePaths (StringArray& lines)
+        {
+            for (int i = 0; i < lines.size(); ++i)
+            {
+                const auto raw = lines[i];
+                const auto t = raw.trimStart();
+                const auto indent = raw.substring (0, raw.length() - t.length());
+                if (t.startsWith ("RECORD_PATH "))
+                {
+                    const auto a = readToken (t, 11), b = readToken (t, a.end);
+                    if (isAbsolutePathText (a.text) || isAbsolutePathText (b.text))
+                        lines.set (i, indent + "RECORD_PATH " + quote (isAbsolutePathText (a.text) ? String ("Media") : a.text)
+                                         + " " + quote (isAbsolutePathText (b.text) ? String() : b.text));
+                }
+                else if (t.startsWith ("RENDER_FILE "))
+                {
+                    if (isAbsolutePathText (readToken (t, 11).text)) lines.set (i, indent + "RENDER_FILE \"\"");
+                }
+            }
+        }
+
+        void mergePlugins (std::vector<PluginUse>& into, const std::vector<PluginUse>& from)
+        {
+            for (auto& p : from)
+            {
+                bool found = false;
+                for (auto& q : into) if (q.fxName == p.fxName) { q.instances += p.instances; found = true; }
+                if (! found) into.push_back (p);
+            }
+        }
 
         bool buildPlan (const File& rpp, Plan& plan, String& error)
         {
@@ -383,10 +477,33 @@ namespace nhs
             plan.lines.addLines (text);
             Scanner sc;
             sc.text (text, 0, &plan.plugins);
+            plan.media = findMedia (plan.lines, rpp.getParentDirectory(), plan.warnings, &plan.missingMedia, &plan.relocatedMedia);
+            // sous-projets : leurs medias, leurs plugins, leurs captures et leur rendu partent avec eux
+            for (auto& m : plan.media)
+            {
+                if (! m.file.hasFileExtension ("rpp")) continue;
+                const auto key = m.file.getFullPathName();
+                if (plan.subs.count (key) > 0) continue;
+                const auto subText = m.file.loadFileAsString();
+                if (! subText.trimStart().startsWith ("<REAPER_PROJECT")) continue;
+                SubProject sp;
+                sp.rpp = m.file;
+                sp.lines.addLines (subText);
+                sp.media = findMedia (sp.lines, m.file.getParentDirectory(), plan.warnings, &plan.missingMedia, &plan.relocatedMedia);
+                for (auto& sm : sp.media)
+                    if (sm.file.hasFileExtension ("rpp"))
+                        plan.warnings.addIfNotAlreadyThere ("Subproject inside a subproject (not packed): " + sm.file.getFileName());
+                sp.media.erase (std::remove_if (sp.media.begin(), sp.media.end(), [] (const MediaRef& r) { return r.file.hasFileExtension ("rpp"); }), sp.media.end());
+                const File proxy (m.file.getFullPathName() + "-PROX");
+                if (proxy.existsAsFile()) sp.proxy = proxy;
+                std::vector<PluginUse> subPlugins;
+                sc.text (subText, 0, &subPlugins);
+                mergePlugins (plan.plugins, subPlugins);
+                plan.subs.emplace (key, std::move (sp));
+            }
             for (auto& p : plan.plugins)
                 if (auto it = sc.versions.find (p.name); it != sc.versions.end()) p.version = it->second;
             plan.captures = sc.captures;
-            plan.media = findMedia (plan.lines, rpp.getParentDirectory(), plan.warnings);
             findPresets (plan.plugins, plan.presets);
             for (auto& p : plan.plugins)
                 if (p.name.containsIgnoreCase ("ReaSamplOmatic"))
@@ -394,7 +511,7 @@ namespace nhs
             for (auto& p : plan.plugins)
                 if (! p.nineHands() && p.format.isNotEmpty() && ! p.vendor.equalsIgnoreCase ("Cockos"))
                     plan.warnings.addIfNotAlreadyThere ("Other brand: " + p.name + (p.vendor.isNotEmpty() ? " (" + p.vendor + ")" : String())
-                                                        + " - its settings travel with the project, not the files it may use.");
+                                                        + ": files it loads are not included.");
             return true;
         }
 
@@ -415,7 +532,22 @@ namespace nhs
                 if (File::isAbsolutePath (c.path) && File (c.path).existsAsFile()) s.bytes += File (c.path).getSize();
                 else s.bytes += (juce::int64) c.data.length() * 3 / 4;     // copie du projet (approximation)
             }
-            for (auto& m : plan.media) { s.bytes += m.file.getSize(); s.mediaNames.add (m.file.getFileName()); }
+            std::set<String> counted;
+            auto addMedia = [&] (const File& f)
+            {
+                if (! counted.insert (f.getFullPathName()).second) return;
+                s.bytes += f.getSize(); s.mediaNames.add (f.getFileName()); ++s.media;
+            };
+            s.media = 0;
+            for (auto& m : plan.media) addMedia (m.file);
+            for (auto& [key, sp] : plan.subs)
+            {
+                for (auto& m : sp.media) addMedia (m.file);
+                if (sp.proxy.existsAsFile()) s.bytes += sp.proxy.getSize();
+            }
+            s.subprojects = (int) plan.subs.size();
+            s.missingMedia = plan.missingMedia;
+            s.relocatedMedia = plan.relocatedMedia;
             for (auto& p : plan.presets) s.bytes += p.file.getSize();
             for (auto& w : plan.warnings) s.warnings.addIfNotAlreadyThere (w);
         }
@@ -464,10 +596,31 @@ namespace nhs
         //   index : nombre (int32), puis pour chaque fichier : nom (int32 + UTF-8), position, taille stockee,
         //           taille d'origine (int64), compresse (uint8 : 1 = zlib)
         // Format 1 (Session 1.0) : zip, toujours lu.
+        // CRC-32 (zlib) de chaque fichier, note dans session.xml et verifie a l'import
+        uint32 crcUpdate (uint32 crc, const void* data, size_t n)
+        {
+            static const auto table = []
+            {
+                std::array<uint32, 256> t {};
+                for (uint32 i = 0; i < 256; ++i)
+                {
+                    uint32 c = i;
+                    for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                    t[i] = c;
+                }
+                return t;
+            }();
+            crc = ~crc;
+            const auto* b = static_cast<const uint8*> (data);
+            for (size_t i = 0; i < n; ++i) crc = table[(crc ^ b[i]) & 0xffu] ^ (crc >> 8);
+            return ~crc;
+        }
+        String crcText (uint32 c) { return String::toHexString ((int64) c).paddedLeft ('0', 8); }
+
         constexpr const char* kMagic = "NHSESS02";
         constexpr const char* kEndMagic = "NHSEND02";
 
-        bool copyStream (InputStream& in, OutputStream& out, const std::atomic<bool>& stop, const std::function<void (juce::int64)>& onBytes)
+        bool copyStream (InputStream& in, OutputStream& out, const std::atomic<bool>& stop, const std::function<void (juce::int64)>& onBytes, uint32* crc = nullptr)
         {
             HeapBlock<char> buf (1 << 20);
             for (;;)
@@ -477,6 +630,7 @@ namespace nhs
                 if (n < 0) return false;
                 if (n == 0) return true;
                 if (! out.write (buf, (size_t) n)) return false;
+                if (crc != nullptr) *crc = crcUpdate (*crc, buf, (size_t) n);
                 if (onBytes) onBytes (n);
             }
         }
@@ -500,10 +654,10 @@ namespace nhs
                 if (compress)
                 {
                     GZIPCompressorOutputStream gz (out, 6);
-                    if (! copyStream (in, gz, stop, count)) return false;
+                    if (! copyStream (in, gz, stop, count, &e.crc)) return false;
                     gz.flush();
                 }
-                else if (! copyStream (in, out, stop, count)) return false;
+                else if (! copyStream (in, out, stop, count, &e.crc)) return false;
                 e.stored = out.getPosition() - e.offset;
                 e.original = orig;
                 entries.push_back (e);
@@ -537,9 +691,10 @@ namespace nhs
                 return ! out.getStatus().failed();
             }
             bool has (const String& name) const { for (auto& e : entries) if (e.name == name) return true; return false; }
+            String crcOf (const String& name) const { for (auto& e : entries) if (e.name == name) return crcText (e.crc); return {}; }
 
         private:
-            struct Entry { String name; juce::int64 offset = 0, stored = 0, original = 0; bool compressed = false; };
+            struct Entry { String name; juce::int64 offset = 0, stored = 0, original = 0; bool compressed = false; uint32 crc = 0; };
             FileOutputStream& out;
             std::vector<Entry> entries;
         };
@@ -618,7 +773,9 @@ namespace nhs
             std::unique_ptr<ZipFile> zip;
         };
 
-        bool extractEntry (const ArchiveReader& ar, int index, const File& dest, const std::atomic<bool>& stop, const std::function<void (juce::int64)>& onBytes = {})
+        // expectedCrc : vide = pas de verification (fichiers de Session 1.0 / 1.1) ; damaged : contenu different de l'original
+        bool extractEntry (const ArchiveReader& ar, int index, const File& dest, const std::atomic<bool>& stop, const std::function<void (juce::int64)>& onBytes = {},
+                           const String& expectedCrc = {}, bool* damaged = nullptr)
         {
             auto in = ar.openEntry (index);
             if (in == nullptr) return false;
@@ -628,9 +785,15 @@ namespace nhs
             {
                 FileOutputStream out (dest);
                 if (! out.openedOk()) return false;
-                ok = copyStream (*in, out, stop, onBytes);
+                uint32 crc = 0;
+                ok = copyStream (*in, out, stop, onBytes, &crc);
                 out.flush();
                 ok = ok && ! out.getStatus().failed();
+                if (ok && expectedCrc.isNotEmpty() && ! crcText (crc).equalsIgnoreCase (expectedCrc))
+                {
+                    ok = false;
+                    if (damaged != nullptr) *damaged = true;
+                }
             }
             if (! ok) dest.deleteFile();
             return ok;
@@ -724,7 +887,9 @@ namespace nhs
             auto* e = manifest->createNewChildElement ("Plugin");
             e->setAttribute ("fx", p.fxName); e->setAttribute ("name", p.name); e->setAttribute ("vendor", p.vendor);
             e->setAttribute ("format", p.format); e->setAttribute ("version", p.version); e->setAttribute ("instances", p.instances);
+            e->setAttribute ("file", p.file);
         }
+        manifest->setAttribute ("subprojects", (int) plan.subs.size());
 
         // captures et IR : fichiers a mettre dans l'archive
         report (0.0f, "Reading the project");
@@ -758,27 +923,50 @@ namespace nhs
 
         // medias : copies dans Project/Media, chemins du projet reecrits
         std::map<String, String> mediaByFile;
-        auto lines = plan.lines;
-        for (auto& m : plan.media)
+        struct TextItem { String text, zip; };
+        std::vector<TextItem> texts;                 // sous-projets reecrits
+        auto addMediaItem = [&] (const File& f, const String& orig) -> String
         {
-            const auto key = m.file.getFullPathName();
-            auto it = mediaByFile.find (key);
-            if (it == mediaByFile.end())
-            {
-                const auto zn = uniqueName (m.file.getFileName(), usedMedia);
-                it = mediaByFile.emplace (key, zn).first;
-                items.push_back ({ m.file, "Project/Media/" + zn });
-                auto* e = manifest->createNewChildElement ("File");
-                e->setAttribute ("kind", "media"); e->setAttribute ("zip", "Project/Media/" + zn);
-                e->setAttribute ("orig", m.original); e->setAttribute ("size", String (m.file.getSize()));
-            }
+            const auto key = f.getFullPathName();
+            if (auto it = mediaByFile.find (key); it != mediaByFile.end()) return it->second;
+            const auto zn = uniqueName (f.getFileName(), usedMedia);
+            mediaByFile.emplace (key, zn);
+            auto* e = manifest->createNewChildElement ("File");
+            e->setAttribute ("kind", "media"); e->setAttribute ("zip", "Project/Media/" + zn);
+            e->setAttribute ("orig", orig); e->setAttribute ("size", String (f.getSize()));
+            if (! f.hasFileExtension ("rpp")) items.push_back ({ f, "Project/Media/" + zn });
+            return zn;
+        };
+        auto rewrite = [] (StringArray& ls, int line, const String& path)
+        {
             // la ligne FILE garde son indentation et ce qui suit le chemin
-            const auto raw = lines[m.line];
+            const auto raw = ls[line];
             const int indent = raw.length() - raw.trimStart().length();
             const auto t = raw.trim();
             const auto tok = readToken (t, 4);
-            lines.set (m.line, raw.substring (0, indent) + "FILE " + quote ("Media/" + it->second) + t.substring (tok.end));
+            ls.set (line, raw.substring (0, indent) + "FILE " + quote (path) + t.substring (tok.end));
+        };
+        auto lines = plan.lines;
+        for (auto& m : plan.media)
+        {
+            const bool isSub = plan.subs.count (m.file.getFullPathName()) > 0;
+            const auto zn = addMediaItem (m.file, m.original);
+            rewrite (lines, m.line, "Media/" + zn);
+            if (! isSub || texts.end() != std::find_if (texts.begin(), texts.end(), [&] (const TextItem& t) { return t.zip == "Project/Media/" + zn; }))
+                continue;
+            // sous-projet : ses medias vont a cote de lui (dans Media), son rendu .rpp-PROX aussi
+            auto& sp = plan.subs.at (m.file.getFullPathName());
+            auto subLines = sp.lines;
+            for (auto& sm : sp.media) rewrite (subLines, sm.line, addMediaItem (sm.file, sm.original));
+            neutralisePaths (subLines);
+            texts.push_back ({ subLines.joinIntoString ("\n") + "\n", "Project/Media/" + zn });
+            if (sp.proxy.existsAsFile())
+            {
+                usedMedia.insert ((zn + "-PROX").toLowerCase());
+                items.push_back ({ sp.proxy, "Project/Media/" + zn + "-PROX" });
+            }
         }
+        if (opt.includeMedia) neutralisePaths (lines);
         for (auto& p : plan.presets)
         {
             items.push_back ({ p.file, "Presets/" + p.rel });
@@ -799,13 +987,30 @@ namespace nhs
             FileOutputStream os (part);
             if (! os.openedOk()) { error = "Cannot write " + package.getFullPathName(); return false; }
             ArchiveWriter w (os);
-            ok = w.addText (manifest->toString(), "session.xml")
-              && w.addText (lines.joinIntoString ("\n") + "\n", "Project/" + projectName);
+            const auto rppZip = "Project/" + projectName;
+            ok = w.addText (lines.joinIntoString ("\n") + "\n", rppZip);
+            for (auto& t : texts) ok = ok && w.addText (t.text, t.zip);
             for (auto& i : items)
             {
                 if (! ok) break;
+                if (w.has (i.zip)) continue;
                 const auto label = i.zip.fromLastOccurrenceOf ("/", false, false);
                 ok = w.addFile (i.file, i.zip, stop, [&] (juce::int64 n) { done += n; report ((float) ((double) done / (double) total), "Packing " + label); });
+            }
+            // sommaire en dernier : il porte le controle (CRC-32) de chaque fichier
+            if (ok)
+            {
+                manifest->setAttribute ("rppCrc", w.crcOf (rppZip));
+                for (auto* f : manifest->getChildWithTagNameIterator ("File"))
+                    if (const auto c = w.crcOf (f->getStringAttribute ("zip")); c.isNotEmpty()) f->setAttribute ("crc", c);
+                for (auto& i : items)
+                    if (i.zip.endsWith ("-PROX"))
+                    {
+                        auto* c = manifest->createNewChildElement ("Check");
+                        c->setAttribute ("zip", i.zip);
+                        c->setAttribute ("crc", w.crcOf (i.zip));
+                    }
+                ok = w.addText (manifest->toString(), "session.xml");
             }
             ok = ok && w.finish();
         }
@@ -834,6 +1039,7 @@ namespace nhs
             PluginUse u;
             u.fxName = p->getStringAttribute ("fx"); u.name = p->getStringAttribute ("name"); u.vendor = p->getStringAttribute ("vendor");
             u.format = p->getStringAttribute ("format"); u.version = p->getStringAttribute ("version"); u.instances = p->getIntAttribute ("instances");
+            u.file = p->getStringAttribute ("file");
             out.plugins.push_back (u);
         }
         std::set<String> zipsNam, zipsIr;
@@ -846,6 +1052,7 @@ namespace nhs
             else if (kind == "preset") ++out.presets;
         }
         for (int i = 0; i < ar.size(); ++i) out.bytes += ar.originalSize (i);
+        out.subprojects = x->getIntAttribute ("subprojects");
         for (auto* w : x->getChildWithTagNameIterator ("Warning")) out.warnings.add (w->getStringAttribute ("text"));
         return true;
     }
@@ -862,6 +1069,21 @@ namespace nhs
         juce::int64 total = 1, done = 0;
         for (int i = 0; i < ar.size(); ++i) total += ar.originalSize (i);
         if (auto e = diskSpaceError (opt.projectParent, total); e.isNotEmpty()) { error = e; return false; }
+
+        // controles CRC-32 (Session 1.2 et suivants)
+        std::map<String, String> crcs;
+        if (x->hasAttribute ("rppCrc")) crcs[x->getStringAttribute ("rpp")] = x->getStringAttribute ("rppCrc");
+        for (auto* f : x->getChildIterator())
+            if ((f->hasTagName ("File") || f->hasTagName ("Check")) && f->hasAttribute ("crc"))
+                crcs[f->getStringAttribute ("zip")] = f->getStringAttribute ("crc");
+        auto crcFor = [&] (const String& zn) { auto it = crcs.find (zn); return it != crcs.end() ? it->second : String(); };
+        auto failRead = [&] (bool damaged, const String& what, const File& dest)
+        {
+            error = stop ? String ("Cancelled.")
+                  : damaged ? "Damaged file in the session: " + what + " (download it again)."
+                            : "Cannot write " + dest.getFullPathName();
+            return false;
+        };
         auto onBytes = [&] (const String& label) { return [&, label] (juce::int64 n) { done += n; report ((float) ((double) done / (double) total), label); }; };
 
         // dossier du projet (supprime si l'import echoue)
@@ -880,8 +1102,9 @@ namespace nhs
             const auto rel = n.fromFirstOccurrenceOf ("Project/", false, false);
             if (! safeRelative (rel)) continue;
             const auto dest = projDir.getChildFile (rel);
-            if (! extractEntry (ar, i, dest, stop, onBytes ("Copying " + rel)))
-            { error = stop ? String ("Cancelled.") : "Cannot write " + dest.getFullPathName(); return false; }
+            bool damaged = false;
+            if (! extractEntry (ar, i, dest, stop, onBytes ("Copying " + rel), crcFor (n), &damaged))
+                return failRead (damaged, rel, dest);
             if (rel.endsWithIgnoreCase (".rpp") && ! rel.containsChar ('/')) out.projectFile = dest;
             else ++out.media;
         }
@@ -910,8 +1133,9 @@ namespace nhs
                 if (idx < 0) { out.warnings.add ("Missing in the Session file: " + zn); continue; }
                 if (! folder.createDirectory()) { error = "Cannot create " + folder.getFullPathName(); return false; }
                 const auto t = tmp.getChildFile (zn);
-                if (! extractEntry (ar, idx, t, stop, onBytes ("Installing " + t.getFileName())))
-                { error = stop ? String ("Cancelled.") : "Cannot read " + zn; return false; }
+                bool damaged = false;
+                if (! extractEntry (ar, idx, t, stop, onBytes ("Installing " + t.getFileName()), crcFor (zn), &damaged))
+                    return failRead (damaged, zn, t);
                 installed = findSame (folder, t, md5 (t));
                 if (installed.existsAsFile()) (ir ? out.irReused : out.namReused)++;
                 else
@@ -942,7 +1166,7 @@ namespace nhs
                 const auto plugin = rel.upToFirstOccurrenceOf ("/", false, false);
                 const auto dest = pluginDir (plugin, false).getChildFile (rel.fromFirstOccurrenceOf ("/", false, false));
                 const auto t = tmp.getChildFile ("presets").getChildFile (rel);
-                if (! extractEntry (ar, idx, t, stop, onBytes ("Adding presets"))) continue;
+                if (! extractEntry (ar, idx, t, stop, onBytes ("Adding presets"), crcFor (f->getStringAttribute ("zip")))) continue;
                 if (rel.startsWith ("Octopus/Plugin presets/")) { out.presetsAdded += mergeOctopusPresets (t, dest); continue; }
                 if (dest.existsAsFile())
                 {
@@ -1103,5 +1327,68 @@ namespace nhs
             }
         }
         return {};
+    }
+
+    //==============================================================================
+    String minimumVersionFor (const String& pluginName)
+    {
+        if (pluginName.equalsIgnoreCase ("Ampire")) return "1.3.1";
+        if (pluginName.equalsIgnoreCase ("Impulse")) return "1.7.1";
+        return {};
+    }
+
+    void checkInstalledPlugins (std::vector<PluginUse>& plugins)
+    {
+        auto norm = [] (const String& t) { String o; for (auto c : t.toLowerCase()) if (CharacterFunctions::isLetterOrDigit (c)) o << String::charToString (c); return o; };
+        const auto uad = File::getSpecialLocation (File::userApplicationDataDirectory);
+        std::set<String> modules, names;
+        bool any = false;
+        for (auto dir : { uad.getChildFile ("REAPER"), uad.getChildFile ("Application Support/REAPER"),
+                          File::getSpecialLocation (File::userHomeDirectory).getChildFile (".config/REAPER") })
+        {
+            if (! dir.isDirectory()) continue;
+            for (auto& ini : dir.findChildFiles (File::findFiles, false, "reaper-*.ini"))
+            {
+                const auto fn = ini.getFileName().toLowerCase();
+                const bool vst = fn.startsWith ("reaper-vstplugins"), clap = fn.startsWith ("reaper-clap-"), au = fn.startsWith ("reaper-auplugins");
+                if (! (vst || clap || au)) continue;
+                any = true;
+                StringArray ls; ls.addLines (ini.loadFileAsString());
+                for (auto& l : ls)
+                {
+                    const auto t = l.trim();
+                    if (t.isEmpty()) continue;
+                    if (t.startsWithChar ('['))
+                    {
+                        // CLAP : une section par module
+                        if (clap) modules.insert (t.substring (1).upToFirstOccurrenceOf ("]", false, false).toLowerCase());
+                        continue;
+                    }
+                    const auto key = t.upToFirstOccurrenceOf ("=", false, false).trim(), val = t.fromFirstOccurrenceOf ("=", false, false);
+                    if (vst)
+                    {
+                        // module=horodatage,identifiant,Nom (Marque)!!!VSTi
+                        modules.insert (key.toLowerCase());
+                        const auto nm = val.fromFirstOccurrenceOf (",", false, false).fromFirstOccurrenceOf (",", false, false).upToFirstOccurrenceOf ("!!!", false, false);
+                        if (nm.isNotEmpty()) names.insert (norm (nm));
+                    }
+                    else if (clap) { if (val.containsChar ('|')) names.insert (norm (val.fromFirstOccurrenceOf ("|", false, false))); }
+                    else names.insert (norm (key));       // AU : « Marque: Nom »
+                }
+            }
+        }
+        if (! any) return;
+        for (auto& p : plugins)
+        {
+            const auto fmt = p.format.toUpperCase();
+            if (fmt.startsWith ("JS") || fmt.isEmpty()) continue;          // effets JS : pas de liste fiable
+            if (p.vendor.equalsIgnoreCase ("Cockos")) { p.installed = 1; continue; }
+            // REAPER range les modules sous leur nom de fichier (les points des VST3 restent, les espaces deviennent « _ »)
+            const auto file = p.file.toLowerCase();
+            const bool byFile = file.isNotEmpty() && (modules.count (file) > 0 || modules.count (file.replaceCharacter (' ', '_')) > 0);
+            const bool byName = names.count (norm (p.name + " (" + p.vendor + ")")) > 0 || names.count (norm (p.vendor + ": " + p.name)) > 0
+                             || names.count (norm (p.name)) > 0;
+            p.installed = byFile || byName ? 1 : 0;
+        }
     }
 }

@@ -1,5 +1,8 @@
 # Backline – historique des modifications
 
+## 1.6.3 (25 déc. 2026)
+- Onglet Session à jour (Session 1.2.0) : sous-projets inclus, fichiers audio déplacés retrouvés, contrôle de chaque fichier à l'import, plugins des autres marques absents de REAPER signalés, interface sans cadres.
+
 ## 1.6.2 (24 déc. 2026)
 - Rubrique Updated : le nombre affiché est celui des mises à jour du jour (la liste garde tout l'historique).
 

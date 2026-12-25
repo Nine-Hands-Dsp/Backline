@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # Backline (NINE HANDS | DSP), anciennement Plugin manager : application Windows / macOS qui compare les VST3 installes
 # dans un dossier aux dernieres versions publiees sur GitHub, et les installe ou les met a jour.
-project(PluginManager VERSION 1.6.2)
+project(PluginManager VERSION 1.6.3)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,7 +35,7 @@ else()
   include(FetchContent)
   FetchContent_Declare(NhSession
     GIT_REPOSITORY https://github.com/Nine-Hands-Dsp/Session.git
-    GIT_TAG 919269a65f8765f597ab08a68356e612ef1629e1
+    GIT_TAG 65fb2cf2b4f1dcaef427dedb41a478305d5e5f88
     SOURCE_SUBDIR "sources-only")      # sources seulement (pas l'application Session)
   FetchContent_MakeAvailable(NhSession)
   set(SESSION_SRC "${nhsession_SOURCE_DIR}/Source")
