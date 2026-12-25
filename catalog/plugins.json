@@ -737,6 +737,20 @@
       "sortie": "2026-12-25T01:43:56+01:00",
       "sortie_version": "3.4.1",
       "imgHash": "6ecfa27e7063"
+    },
+    {
+      "nom": "NHC Sampler",
+      "version": "3.10.1",
+      "famille": "out",
+      "description": "Groovebox à pads : sampler, chop, séquenceur, claviers, effets et mixeur, sorties séparées par banque.",
+      "depot": "NHC",
+      "windows": "https://github.com/Nine-Hands-Dsp/NHC/releases/latest/download/NHC-Sampler-VST3-Windows.zip",
+      "macos": "https://github.com/Nine-Hands-Dsp/NHC/releases/latest/download/NHC-Sampler-VST3-macOS.zip",
+      "notice": "",
+      "type": "instrument",
+      "sortie": "2026-12-25T12:00:00+01:00",
+      "sortie_version": "3.10.1",
+      "imgHash": "c95fdf7a7c45"
     }
   ]
 }
