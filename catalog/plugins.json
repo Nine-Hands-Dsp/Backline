@@ -1,5 +1,5 @@
 {
-  "date": "25 décembre 2026",
+  "date": "26 décembre 2026",
   "familles": [
     {
       "id": "sat",
@@ -530,9 +530,9 @@
     },
     {
       "nom": "CompMix",
-      "version": "1.2.0",
+      "version": "1.4.0",
       "famille": "fil",
-      "description": "Compresseur optique : cellule T4 modélisée, lampes, HF, filtre du détecteur et MIX, plus un mode multibande 4 bandes à graphique.",
+      "description": "Compresseur à genou doux, retour en trois temps, filtre du détecteur et MIX, plus un mode multibande 4 bandes à graphique.",
       "depot": "CompMix",
       "windows": "https://github.com/Nine-Hands-Dsp/CompMix/releases/latest/download/CompMix-VST3-Windows.zip",
       "macos": "https://github.com/Nine-Hands-Dsp/CompMix/releases/latest/download/CompMix-VST3-macOS.zip",
