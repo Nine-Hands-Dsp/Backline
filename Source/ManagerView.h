@@ -642,6 +642,7 @@ namespace pm
         std::thread checker;
         std::atomic<bool> stopFlag { false }, checking { false };
         Time checkedAt; String appLatest, appUrl;
+        bool nasSeen = true;         // un NAS a repondu au dernier controle (sinon : tout vient de GitHub)
         int ghChecked = 0;           // VST3 dont la version GitHub a ete trouvee au dernier controle
         // mise a jour de l'application elle-meme
         std::thread updater;
@@ -1025,7 +1026,8 @@ namespace pm
                 if (current().isNotEmpty()) s = "Installing " + nameOf (current()) + "  " + String (roundToInt (progress.load() * 100.0f)) + " %"
                                                   + (queuedCount() == 0 ? String() : "  -  " + String (queuedCount()) + " queued");
                 else if (checking) s = "Checking " + server() + "...";
-                else if (checkedAt.toMilliseconds() > 0) s = "Checked " + checkedAt.formatted ("%d/%m/%Y %H:%M") + "  -  " + server() + (ghChecked > 0 ? "  +  GitHub" : "");
+                else if (checkedAt.toMilliseconds() > 0) s = "Checked " + checkedAt.formatted ("%d/%m/%Y %H:%M") + "  -  "
+                                                                + (nasSeen ? server() + (ghChecked > 0 ? "  +  GitHub" : "") : String ("GitHub  (no NAS: notices unavailable)"));
             }
             const auto dot = Rectangle<float> (14.0f, 14.0f).withPosition (sr.getX(), sr.getCentreY() - 7.0f);
             if (err) { g.setColour (kRed); g.fillEllipse (dot); }
@@ -1594,7 +1596,7 @@ namespace pm
             SafePointer<ManagerView> self (this);
             checker = std::thread ([this, self, repos]
             {
-                String json; StringArray names = repos; bool newImages = false;
+                String json; StringArray names = repos; bool newImages = false, nas = false;
                 {
                     // adresse reglee, sinon NAS local, sinon NAS via Tailscale : la premiere qui repond est gardee
                     String t;
@@ -1606,7 +1608,8 @@ namespace pm
                         t = Net::serverText ("plugins.json", cand == reglee ? 10000 : 6000);
                         if (t.isNotEmpty()) break;
                     }
-                    if (t.isEmpty()) setServerFallback ({});
+                    nas = t.isNotEmpty();
+                    if (! nas) { setServerFallback ({}); if (! stopFlag) t = catalogFromGitHub(); }
                     // vignettes publiees sur GitHub (depot Backline, catalog/img) : prioritaires sur celles du NAS
                     std::map<String, String> ghImg;
                     {
@@ -1686,11 +1689,11 @@ namespace pm
                 String app, appUrl;
                 if (! stopFlag)
                 {
-                    app = cleanVersion (Net::serverText ("app/version.txt").trim());
+                    if (nas) app = cleanVersion (Net::serverText ("app/version.txt").trim());
                     const auto g = Net::ghLatestAsset ("Backline", String ("Backline-") + (isMac ? "macOS" : "Windows") + ".zip");
                     if (g.first.isNotEmpty() && (app.isEmpty() || compareVersions (g.first, app) > 0)) { app = g.first; appUrl = g.second; }
                 }
-                MessageManager::callAsync ([sp = self, json, tags, gh, hist, app, appUrl, newImages]
+                MessageManager::callAsync ([sp = self, json, tags, gh, hist, app, appUrl, newImages, nas]
                 {
                     if (sp == nullptr) return;
                     if (json.isNotEmpty() && json != Catalog::cacheFile().loadFileAsString())
@@ -1713,7 +1716,7 @@ namespace pm
                             p.latest = p.ghVersion; p.ghUrl = g->second.second;
                         }
                     }
-                    sp->ghChecked = okGh;
+                    sp->ghChecked = okGh; sp->nasSeen = nas;
                     // historique : on fusionne avec celui deja connu (le flux ne donne que les 10 dernieres Releases)
                     for (auto& [k, v] : hist)
                     {
@@ -1730,7 +1733,8 @@ namespace pm
                     if (json.isEmpty() && okGh > 0) sp->status = "!NAS not reachable: versions and downloads from GitHub only (click here to edit the server list).";
                     else if (json.isEmpty()) sp->status = "!No server answers (" + String (serverCandidates().size()) + " checked addresses tried): check Tailscale is connected, or click here to edit the server list.";
                     else if (ok == 0) sp->status = "!Server list is empty (" + server() + ").";
-                    else if (okGh == 0) sp->status = "!GitHub cannot be reached: versions and downloads from the NAS for now.";
+                    else if (okGh == 0) sp->status = nas ? "!GitHub cannot be reached: versions and downloads from the NAS for now."
+                                                         : "!GitHub versions cannot be read for now.";
                     sp->rescan();
                     sp->maybeSelfUpdate();
                 });

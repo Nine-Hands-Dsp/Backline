@@ -429,6 +429,18 @@ namespace pm
         return f;
     }
 
+    // liste publiee sur GitHub (depot Backline), utilisee quand aucun NAS ne repond, par exemple chez un ami :
+    // toujours les derniers VST3. Les notices ne sont que sur le NAS : elles sont retirees (bouton Notice grise).
+    inline String catalogFromGitHub()
+    {
+        auto v = JSON::parse (Net::getText (Net::noCache (kGhRaw + "catalog/plugins.json"), 10000));
+        auto* ps = v.getProperty ("plugins", var()).getArray();
+        if (ps == nullptr || ps->isEmpty()) return {};
+        for (auto& p : *ps)
+            if (auto* o = p.getDynamicObject()) { o->setProperty ("notice", ""); o->setProperty ("notice_maj", ""); }
+        return JSON::toString (v);
+    }
+
     // ouvre la notice (navigateur pour une adresse web, lecteur PDF pour un dossier reseau)
     inline void openOnServer (const String& rel)
     {

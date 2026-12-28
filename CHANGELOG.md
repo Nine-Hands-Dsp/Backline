@@ -1,5 +1,9 @@
 # Backline – historique des modifications
 
+## 1.6.4 (28 déc. 2026)
+- Sans NAS (chez un ami, par ex.), Backline fonctionne entièrement avec GitHub : liste toujours à jour, y compris les nouveaux VST3, versions, vignettes, changelogs et mises à jour de Backline.
+- Plus de message rouge dans ce cas : la ligne d'état indique « GitHub (no NAS: notices unavailable) » et le bouton Notice est grisé. Dès que le NAS répond, les notices reviennent.
+
 ## 1.6.3 (25 déc. 2026)
 - Onglet Session à jour (Session 1.2.0) : sous-projets inclus, fichiers audio déplacés retrouvés, contrôle de chaque fichier à l'import, plugins des autres marques absents de REAPER signalés, interface sans cadres.
 
